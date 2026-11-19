@@ -4,6 +4,90 @@
 #include "test_fused_attention.cuh"
 
 namespace sense {
+inline void check_verify_attention(bool benchmark) {
+  constexpr int max_rows = 4;
+  Storage memory;
+  auto* keys = memory.reserve<BF>(max_context * 1024);
+  auto* values = memory.reserve<BF>(max_context * 1024);
+  auto* query = memory.reserve<BF>(max_rows * hidden);
+  auto* gates = memory.reserve<BF>(max_rows * 2 * hidden);
+  auto* output = memory.reserve<BF>(max_rows * hidden);
+  auto* partial = memory.reserve<DecodeAttentionPartial>(max_rows * 16 * decode_splits(max_context, decode_tile));
+  auto* backup = memory.reserve<BF>(2048);
+  auto fill = [](BF* data, int n, unsigned seed) { fill_attention_input<<<(n + 255) / 256, 256>>>(data, n, seed); };
+  fill(keys, max_context * 1024, 8301);
+  fill(values, max_context * 1024, 16821);
+  fill(query, max_rows * hidden, 50347);
+  fill(gates, max_rows * 2 * hidden, 623);
+  auto launch = [&](int group, int length, int rows) {
+    switch (group) {
+      case 0:
+        for (int r = 0; r < rows; ++r)
+          launch_split_decode_attention(query + r * hidden, keys, values, gates + r * 2 * hidden,
+                                        output + r * hidden, partial, length + r);
+        break;
+      case 1: launch_verify_decode_attention<1>(query, keys, values, gates, output, partial, length, rows); break;
+      case 2: launch_verify_decode_attention<2>(query, keys, values, gates, output, partial, length, rows); break;
+      case 4: launch_verify_decode_attention<4>(query, keys, values, gates, output, partial, length, rows); break;
+    }
+  };
+  std::array<BF, max_rows * hidden> expected{}, got{};
+  auto read = [&](auto& result, int rows) {
+    check(cudaMemcpy(result.data(), output, rows * hidden * sizeof(BF), cudaMemcpyDeviceToHost));
+  };
+  for (int rows : {2, 3, 4}) {
+    for (int length : {1, 127, 128, 129, 1024, 8192, 16384, max_context - rows + 1}) {
+      launch(0, length, rows);
+      read(expected, rows);
+      for (int group : {1, 2, 4}) {
+        launch(group, length, rows);
+        read(got, rows);
+        if (!std::equal(got.begin(), got.begin() + rows * hidden, expected.begin()))
+          throw std::runtime_error("Batched verify attention differs from single rows");
+      }
+      constexpr size_t bytes = 1024 * sizeof(BF);
+      auto* future_k = keys + length * 1024;
+      auto* future_v = values + length * 1024;
+      check(cudaMemcpyAsync(backup, future_k, bytes, cudaMemcpyDeviceToDevice));
+      check(cudaMemcpyAsync(backup + 1024, future_v, bytes, cudaMemcpyDeviceToDevice));
+      check(cudaMemsetAsync(future_k, 0xff, bytes));
+      check(cudaMemsetAsync(future_v, 0xff, bytes));
+      for (int group : {1, 2, 4}) {
+        launch(group, length, rows);
+        read(got, 1);
+        if (!std::equal(got.begin(), got.begin() + hidden, expected.begin()))
+          throw std::runtime_error("Batched verify attention consumed a masked future row");
+      }
+      check(cudaMemcpyAsync(future_k, backup, bytes, cudaMemcpyDeviceToDevice));
+      check(cudaMemcpyAsync(future_v, backup + 1024, bytes, cudaMemcpyDeviceToDevice));
+    }
+  }
+  std::cout << "Exact verify attention for R=2..4, grouped launches, shared KV and masked tile boundaries.\n";
+  if (!benchmark) return;
+
+  cudaEvent_t start{}, stop{};
+  check(cudaEventCreate(&start));
+  check(cudaEventCreate(&stop));
+  for (int length : {128, 1024, 8192, 16384}) {
+    for (int rows : {2, 3, 4}) {
+      for (int group : {0, 1, 2, 4}) {
+        for (int i = 0; i < 10; ++i) launch(group, length, rows);
+        check(cudaEventRecord(start));
+        constexpr int repeats = 80;
+        for (int i = 0; i < repeats; ++i) launch(group, length, rows);
+        check(cudaEventRecord(stop));
+        check(cudaEventSynchronize(stop));
+        float ms;
+        check(cudaEventElapsedTime(&ms, start, stop));
+        std::cout << "length=" << length << " rows=" << rows << " group=" << group
+                  << " us=" << ms * 1000 / repeats << '\n';
+      }
+    }
+  }
+  check(cudaEventDestroy(stop));
+  check(cudaEventDestroy(start));
+}
+
 void check_decode_attention(bool benchmark) {
   Storage memory;
   auto* keys = memory.reserve<BF>(max_context * 1024);

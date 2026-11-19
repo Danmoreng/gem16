@@ -4,6 +4,7 @@
 #include "cuda/nvfp4/reference.h"
 #include "cuda/nvfp4/sm120.h"
 #include "decode_attention.cuh"
+#include "head_selection.cuh"
 #include "fused_attention.h"
 #include "mtp_schedule.h"
 #include "prefill.cuh"
@@ -89,7 +90,8 @@ struct Session {
       attention_scores = memory.reserve<float>(size_t(std::min(row_capacity, attention_query_batch)) * 16 * capacity);
     }
     if (decode_attention == DecodeAttention::SplitKv)
-      decode_partials = memory.reserve<DecodeAttentionPartial>(16 * decode_splits(capacity, decode_tile));
+      decode_partials = memory.reserve<DecodeAttentionPartial>(
+          std::max(1, verify_rows) * 16 * decode_splits(capacity, decode_tile));
     if (projection == PrefillProjection::ScaledFp16 || projection == PrefillProjection::PartialFp16) {
       if (precision != Precision::W4A8) throw std::runtime_error("scaled prefill requires W4A8");
       scaled_scratch = memory.reserve<BF>(rows * inner);
@@ -179,8 +181,14 @@ struct Session {
     rope<<<dim3(4, n), 32>>>(k, pos);
     check(cudaMemcpyAsync(slot.value + pos * 1024, value, n * 1024 * sizeof(BF), cudaMemcpyDeviceToDevice));
     if constexpr (verifying) {
-      for (int row = 0; row < n; ++row)
-        decode_attention_row(slot, row, pos + row + 1, decode);
+      if (decode == DecodeAttention::SplitKv && pos + n <= 1024) {
+        launch_verify_decode_attention<1>(query, slot.key, slot.value, wide, context, decode_partials, pos + 1, n);
+      } else if (decode == DecodeAttention::SplitKv && n == 4 && pos + 1 >= 16384) {
+        launch_verify_decode_attention<4>(query, slot.key, slot.value, wide, context, decode_partials, pos + 1, n);
+      } else {
+        for (int row = 0; row < n; ++row)
+          decode_attention_row(slot, row, pos + row + 1, decode);
+      }
     } else if constexpr (batched) {
       if (prefill_attention == PrefillAttention::Fused) {
         launch_fused_attention(query, slot.key, slot.value, wide, context, attention_accumulator, pos, n);
@@ -271,7 +279,7 @@ struct Session {
     check(cudaGetLastError());
   }
   void verify(std::span<const int> inputs, BF* states, BF* all_logits, int* winners,
-              const GdnReplaySlot* replay = nullptr) {
+              const GdnReplaySlot* replay = nullptr, HeadPeak* head_peaks = nullptr) {
     if (inputs.size() < 2 || inputs.size() > size_t(verify_rows) || inputs.size() > size_t(capacity - pos))
       throw std::runtime_error("invalid SenseNova target verify width");
     int n = int(inputs.size());
@@ -279,7 +287,10 @@ struct Session {
     advance<true, true>(n, false, decode_attention, replay);
     capture_target_hidden(states, n);
     bf16_linear<hidden, 4><<<vocab / 4, 128>>>(model.head, states, all_logits, vocab, n);
-    argmax<<<n, 256>>>(all_logits, winners, suppress_eos);
+    if (head_peaks)
+      select_head(all_logits, head_peaks, winners, n, suppress_eos);
+    else
+      argmax<<<n, 256>>>(all_logits, winners, suppress_eos);
     check(cudaGetLastError());
   }
   template <bool batched, bool verifying = false, bool prompt_row = false>

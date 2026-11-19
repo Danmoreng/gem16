@@ -4,8 +4,14 @@
 #include <span>
 
 #include "decode_attention.cuh"
+#include "head_selection.cuh"
 
 namespace sense {
+__global__ void gather_draft_embedding(const BF* embeddings, const int* token, BF* row) {
+  int column = blockIdx.x * blockDim.x + threadIdx.x;
+  row[column] = embeddings[size_t(*token) * hidden + column];
+}
+
 // The pinned SGLang MTP forward uses post-norm hidden states. At RoPE position p
 // the draft pairs target hidden[p] with the next known token, token[p + 1].
 struct DraftSession {
@@ -15,6 +21,7 @@ struct DraftSession {
   Storage memory;
   BF *embedding, *pair, *state, *normalized, *key_projection;
   BF *key, *value, *query_gate, *query, *context, *projected, *gate, *up, *logits;
+  HeadPeak* head_peaks;
   int* winner;
   float* scores_buffer;
   DecodeAttentionPartial* partial;
@@ -39,6 +46,7 @@ struct DraftSession {
     gate = memory.reserve<BF>(inner);
     up = memory.reserve<BF>(inner);
     logits = memory.reserve<BF>(vocab);
+    head_peaks = memory.reserve<HeadPeak>(head_tiles);
     winner = memory.reserve<int>(1);
     scores_buffer = attention == DecodeAttention::Reference ? memory.reserve<float>(16 * capacity) : nullptr;
     partial = attention == DecodeAttention::SplitKv
@@ -68,6 +76,10 @@ struct DraftSession {
       check(cudaMemcpyAsync(embedding + i * hidden, model.embed + size_t(token) * hidden,
                             hidden * sizeof(BF), cudaMemcpyDeviceToDevice));
     }
+    project_embedded_kv(rows, previous_hidden);
+  }
+
+  void project_embedded_kv(int rows, const BF* previous_hidden) {
     rms<<<rows, 128>>>(embedding, weights.embed_norm, pair, hidden, hidden, 2 * hidden);
     rms<<<rows, 128>>>(previous_hidden, weights.hidden_norm, pair + hidden, hidden, hidden, 2 * hidden);
     linear<2 * hidden>(weights.fc, pair, state, hidden, rows);
@@ -92,9 +104,20 @@ struct DraftSession {
 
   // normalized becomes the post-norm draft hidden for the next proposal. The
   // next call may consume it as previous_hidden before overwriting this buffer.
-  void step(int token, const BF* previous_hidden, bool suppress_eos) {
+  void step(int token, const BF* previous_hidden, bool suppress_eos, int* output = nullptr) {
     if (pos >= capacity) throw std::runtime_error("MTP position exceeds capacity");
     project_kv(std::span(&token, 1), previous_hidden);
+    finish_step(suppress_eos, output ? output : winner);
+  }
+
+  void step_from_device(const int* token, bool suppress_eos, int* output) {
+    if (pos >= capacity) throw std::runtime_error("MTP position exceeds capacity");
+    gather_draft_embedding<<<hidden / 256, 256>>>(model.embed, token, embedding);
+    project_embedded_kv(1, normalized);
+    finish_step(suppress_eos, output);
+  }
+
+  void finish_step(bool suppress_eos, int* output) {
     linear(weights.q, normalized, query_gate, 2 * hidden);
     rms<<<16, 128>>>(query_gate, weights.q_norm, query, 256, 512);
     rope<<<16, 32>>>(query, pos);
@@ -116,7 +139,7 @@ struct DraftSession {
     add_residual<<<16, 256>>>(state, projected);
     rms<<<1, 128>>>(state, weights.norm, normalized, hidden, hidden);
     linear(model.head, normalized, logits, vocab);
-    argmax<<<1, 256>>>(logits, winner, suppress_eos);
+    select_head(logits, head_peaks, output, 1, suppress_eos);
     check(cudaGetLastError());
     ++pos;
   }

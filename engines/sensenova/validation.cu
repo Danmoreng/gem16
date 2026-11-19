@@ -8,6 +8,7 @@
 #include "mtp.cuh"
 #include "test_decode_attention.cuh"
 #include "test_draft.cuh"
+#include "test_head_selection.cuh"
 #include "test_w4a4_prefill.cuh"
 namespace {
 __global__ void different_bytes(const unsigned char* a, const unsigned char* b, size_t count, int* mismatch) {
@@ -268,6 +269,16 @@ int main(int argc, char** argv) try {
   bool w4a8_decode = consume_w4a8_decode_option(argc, argv, precision, projection);
   if (argc == 2 && std::string_view(argv[1]) == "--check-fused-attention") {
     check_fused_attention();
+    return 0;
+  }
+  if (argc == 2 && (std::string_view(argv[1]) == "--check-head-selection" ||
+                    std::string_view(argv[1]) == "--bench-head-selection")) {
+    check_head_selection(std::string_view(argv[1]) == "--bench-head-selection");
+    return 0;
+  }
+  if (argc == 2 && (std::string_view(argv[1]) == "--check-verify-attention" ||
+                    std::string_view(argv[1]) == "--bench-verify-attention")) {
+    check_verify_attention(std::string_view(argv[1]) == "--bench-verify-attention");
     return 0;
   }
   if (argc == 2 && (std::string_view(argv[1]) == "--check-decode-attention" ||

@@ -33,6 +33,7 @@ int main(int argc, char** argv) try {
     w4a8_decode = true;
   }
   int depth = consume_mtp_option(argc, argv, w4a8_decode ? Precision::W4A8 : precision);
+  bool text_lookup = consume_mtp_lookup_option(argc, argv, depth);
   bool benchmark = argc > 1 && std::string_view(argv[1]) == "--fixed-output-benchmark";
   if (benchmark) {
     --argc;
@@ -44,7 +45,7 @@ int main(int argc, char** argv) try {
         "[--prefill-projection mixed|scaled-fp16|partial-fp16|cutlass-fp4] "
         "[--decode-attention reference|split-kv] "
         "[--decode-precision w4a8] "
-        "[--mtp-draft-tokens 0|1|2|3] "
+        "[--mtp-draft-tokens 0|1|2|3] [--mtp-text-lookup] "
         "[--fixed-output-benchmark] model.safetensors "
         "max_new_tokens token_id [...]\n"
         "default profile: W4A4 CUTLASS prefill (2048 rows, fused attention), "
@@ -67,7 +68,7 @@ int main(int argc, char** argv) try {
                   w4a8_decode);
   session.suppress_eos = benchmark;
   std::optional<MtpSession> mtp;
-  if (depth) mtp.emplace(session, width);
+  if (depth) mtp.emplace(session, width, text_lookup);
   check(cudaDeviceSynchronize());
   std::cerr << "SenseNova Preview | " << gpu.name
             << " | prefill " << (precision == Precision::W4A8 ? "W4A8" : "W4A4")
@@ -86,6 +87,11 @@ int main(int argc, char** argv) try {
             << " | 200 resident FP4 matrices | 56 visits | BF16 KV, FP32 recurrent state and mHC | text, greedy\n";
   if (mtp) {
     std::cerr << "mtp_capacity=" << session.capacity << " verify=batched-mixed-w4a8/gdn-replay"
+              << " head_selection=segmented-bf16"
+              << " verify_attention=" << (decode == DecodeAttention::SplitKv ? "grouped-short/shared-kv-r4-16k" : "reference")
+              << " draft_chain=device-ids"
+              << " proposal_source=" << (text_lookup ? "bf16+text-lookup" : "bf16")
+              << " mixed_weight_loads=" << (model.cutlass_fp4 ? "vector-row-major" : "row8")
               << " reserved_verify_rows=" << session.verify_rows
               << " weights_bytes=" << model.storage.bytes << " target_arena_bytes=" << session.memory.bytes
               << " draft_arena_bytes=" << mtp->draft.memory.bytes << " verify_arena_bytes=" << mtp->verifier.memory.bytes

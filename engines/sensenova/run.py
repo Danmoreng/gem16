@@ -47,6 +47,8 @@ def add_inference_arguments(parser):
     group.add_argument("--decode-attention", choices=("reference", "split-kv"))
     group.add_argument("--decode-precision", choices=("w4a8",))
     group.add_argument("--mtp-draft-tokens", type=int, choices=(0, 1, 2, 3))
+    group.add_argument("--mtp-text-lookup", action="store_true",
+                       help="Use exact text matches after the first neural proposal (requires D2 or D3)")
 
 
 def inference_options(args):
@@ -56,6 +58,8 @@ def inference_options(args):
         value = getattr(args, name)
         if value is not None:
             options.extend(("--" + name.replace("_", "-"), str(value)))
+    if args.mtp_text_lookup:
+        options.append("--mtp-text-lookup")
     return options
 
 

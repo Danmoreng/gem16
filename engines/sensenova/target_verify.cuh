@@ -76,6 +76,7 @@ struct TargetVerifier {
   int width;
   BF *states, *logits;
   int* winners;
+  HeadPeak* head_peaks;
   std::array<int, max_verify_rows> inputs{}, selected{};
   int first = 0, rows = 0;
 
@@ -83,7 +84,8 @@ struct TargetVerifier {
       : target(target),
         width(checked_width(target, reserved_rows)),
         states(memory.reserve<BF>(width * hidden)), logits(memory.reserve<BF>(width * vocab)),
-        winners(memory.reserve<int>(width)) {
+        winners(memory.reserve<int>(width)),
+        head_peaks(use_replay ? memory.reserve<HeadPeak>(width * head_tiles) : nullptr) {
     if (use_replay) replay.emplace(target, memory, width);
     else checkpoint.emplace(memory);
   }
@@ -110,7 +112,8 @@ struct TargetVerifier {
         check(cudaMemcpyAsync(winners + row, target.winner, sizeof(int), cudaMemcpyDeviceToDevice));
       }
     } else {
-      target.verify(std::span(inputs).first(rows), states, logits, winners, replay ? replay->slots.data() : nullptr);
+      target.verify(std::span(inputs).first(rows), states, logits, winners,
+                    replay ? replay->slots.data() : nullptr, head_peaks);
     }
     check(cudaMemcpy(selected.data(), winners, rows * sizeof(int), cudaMemcpyDeviceToHost));
   }

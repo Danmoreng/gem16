@@ -1,4 +1,5 @@
 #include "mtp_schedule.h"
+#include "mtp_lookup.h"
 
 #include <iostream>
 
@@ -35,6 +36,26 @@ int main() try {
       }
     }
   }
+  MtpLookup lookup(16);
+  for (int token : {10, 20, 30, 40, 50, 60, 10, 20}) lookup.append(token);
+  std::array<int, 2> continuation{};
+  if (lookup.propose(30, 41, continuation) != 0 ||
+      lookup.propose(30, 40, continuation) != 2 || continuation != std::array{50, 60})
+    throw std::runtime_error("MTP lookup did not match the pending ID and first proposal");
+  lookup.append(30);
+  lookup.append(40);
+  lookup.append(70);
+  lookup.append(10);
+  lookup.append(20);
+  if (lookup.propose(30, 40, continuation) != 2 || continuation != std::array{70, 10})
+    throw std::runtime_error("MTP lookup did not select the latest committed match");
+  MtpLookup expired(4104);
+  for (int token : {10, 20, 30, 40, 50, 60}) expired.append(token);
+  for (int i = 0; i < 4096; ++i) expired.append(100);
+  expired.append(10);
+  expired.append(20);
+  if (expired.propose(30, 40, continuation))
+    throw std::runtime_error("MTP lookup read past its history window");
   std::cout << "Greedy MTP prefix, both EOS IDs, output limits and context limits passed for D0-D3.\n";
   return 0;
 } catch (const std::exception& e) {

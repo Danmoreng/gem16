@@ -32,7 +32,7 @@ register layout specified by the [NVIDIA PTX ISA](https://docs.nvidia.com/cuda/p
 
 The text frontend uses Python with tokenizers and Jinja2 to apply the pinned chat template.
 It selects greedy decoding and thinking off. Use `--thinking` for the reasoning template.
-The native executable accepts `[--precision w4a4|w4a8] [--prefill-chunk N] [--prefill-attention MODE] [--prefill-projection MODE] [--decode-attention MODE] [--decode-precision w4a8] [--mtp-draft-tokens N] [--fixed-output-benchmark] model.safetensors max_new_tokens token_id [...]`.
+The native executable accepts `[--precision w4a4|w4a8] [--prefill-chunk N] [--prefill-attention MODE] [--prefill-projection MODE] [--decode-attention MODE] [--decode-precision w4a8] [--mtp-draft-tokens N] [--mtp-text-lookup] [--fixed-output-benchmark] model.safetensors max_new_tokens token_id [...]`.
 The session supports up to 17,519 total tokens. The benchmark option masks both EOS IDs and reports progress
 at chunk boundaries coinciding with multiples of 2,048 prompt tokens. The checkpoint includes vision and MTP weights.
 
@@ -85,10 +85,24 @@ and [BF16 draft forward](https://github.com/sgl-project/sglang/blob/336c54ac1e72
 
 Target verification uses causal rows of the same sequence with regular mixed W4A8 projections and the
 selected decode attention. Adjacent projections share the quantized input when they take the same
-rows and use identical W4A8 calibration. A complete acceptance swaps in the tentative FP32 GDN state. A partial
+rows and use identical W4A8 calibration. The hybrid path loads aligned weight stripes and scales
+from the resident row-major layout. With split-KV, the verifier groups short-context launches and
+shares the KV tile across four verify rows at 16K and above. The draft and verifier select top-1
+from BF16-rounded logits with a segmented reduction and preserve the lower-ID tie rule.
+A complete acceptance swaps in the tentative FP32 GDN state. A partial
 acceptance replays only the committed GDN transitions and updates convolution history from recorded
 pre-convolution values. Rejected K/V rows are overwritten before reuse. Both EOS IDs and the output
 budget apply to each generated ID. Short tails use ordinary decode.
+
+The fixed-depth neural chain feeds proposal IDs directly to the next draft step on the GPU.
+The host reads the proposal group before target verification. If a draft EOS occurs, only
+the prefix through that EOS reaches the target. The runner counts any later draft steps
+discarded in that group.
+
+With D2 or D3, `--mtp-text-lookup` selects an experimental alternative for repeated text.
+It makes one BF16 neural proposal, then looks for a four-ID suffix match in the last 4,096
+processed prompt and output IDs. Any extra proposals go through the same target verifier
+and shifted draft-KV repair. The runner reports proposed and accepted lookup IDs.
 
 The runner reports the configured depth, reserved rows and GPU arena bytes at startup, and reports
 accepted prefixes, verify rows and time spent in priming, drafting, verification and commit at exit.
@@ -151,7 +165,9 @@ partial tiles, the maximum context boundary and causal masking against scalar at
 `sensenova-validation --check-decode-attention` checks the split-KV alternatives against scalar attention
 and verifies future-row masking up to the full context. `--bench-decode-attention` measures the tile
 sizes separately using CUDA events. Build and run `sensenova-mtp-schedule-test` for the host EOS and
-budget tests. `sensenova-validation [--decode-attention MODE] model.safetensors --check-verify` tests
+budget tests. `--check-verify-attention` compares grouped verification with single rows at
+tile and context boundaries. `--check-head-selection` checks BF16 ties and EOS handling at
+every verify width. `sensenova-validation [--decode-attention MODE] model.safetensors --check-verify` tests
 both the checkpoint-based serial verifier and the batched GDN replay path against ordinary decode,
 including every rejection position for D1–D3, all provisional logits and committed Target/Draft state.
 With the same model path, `--check-draft-priming` compares one-shot and unevenly chunked draft priming.

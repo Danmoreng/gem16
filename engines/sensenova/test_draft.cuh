@@ -15,8 +15,8 @@ inline void check_draft_priming(const Model& model) {
   Storage scratch;
   BF* capture = scratch.reserve<BF>(ids.size() * hidden);
   Session target(model, ids.size(), Precision::W4A8, ids.size());
-  DraftSession whole(model, ids.size(), DecodeAttention::Reference);
-  DraftSession chunked(model, ids.size(), DecodeAttention::Reference);
+  DraftSession whole(model, ids.size() + 2, DecodeAttention::Reference);
+  DraftSession chunked(model, ids.size() + 2, DecodeAttention::Reference);
 
   target.prefill(ids, true);
   int current = read_winner(target.winner);
@@ -42,12 +42,22 @@ inline void check_draft_priming(const Model& model) {
     check(cudaMemcpy(y.data(), b, size * sizeof(BF), cudaMemcpyDeviceToHost));
     return x == y;
   };
-  if (chunked.pos != whole.pos || whole.pos != int(ids.size()) ||
-      current != read_winner(chunk_target.winner) || read_winner(whole.winner) != read_winner(chunked.winner) ||
-      !equal(whole.key, chunked.key, ids.size() * 1024) || !equal(whole.value, chunked.value, ids.size() * 1024) ||
-      !equal(whole.normalized, chunked.normalized, hidden) || !equal(whole.logits, chunked.logits, vocab))
-    throw std::runtime_error("SenseNova whole/chunked MTP priming differs");
+  auto compare_drafts = [&](int position) {
+    if (chunked.pos != position || whole.pos != position ||
+        read_winner(whole.winner) != read_winner(chunked.winner) ||
+        !equal(whole.key, chunked.key, position * 1024) || !equal(whole.value, chunked.value, position * 1024) ||
+        !equal(whole.normalized, chunked.normalized, hidden) || !equal(whole.logits, chunked.logits, vocab))
+      throw std::runtime_error("SenseNova MTP priming or device draft differs");
+  };
+  if (current != read_winner(chunk_target.winner)) throw std::runtime_error("MTP prompt winners differ");
+  compare_drafts(ids.size());
   std::cout << "Exact draft K/V, final hidden and logits after full and unequal-chunk priming.\n";
+  for (int i = 1; i <= 2; ++i) {
+    whole.step(read_winner(whole.winner), whole.normalized, true);
+    chunked.step_from_device(chunked.winner, true, chunked.winner);
+    compare_drafts(ids.size() + i);
+  }
+  std::cout << "Device ID chain matches the host chain through the third proposal.\n";
 }
 
 // Binary trace for the independent CPU oracle. Each row starts with seven int32s,
@@ -55,7 +65,8 @@ inline void check_draft_priming(const Model& model) {
 inline void dump_draft_trace(const Model& model) {
   constexpr std::array<int, 4> ids{12, 412, 6991, 135};
   Session target(model, ids.size(), Precision::W4A8);
-  DraftSession draft(model, ids.size() + 1, DecodeAttention::Reference);
+  constexpr int trace_rows = ids.size() + 2;
+  DraftSession draft(model, trace_rows, DecodeAttention::Reference);
   Storage scratch;
   BF* target_capture = scratch.reserve<BF>(hidden);
   BF* draft_capture = scratch.reserve<BF>(hidden);
@@ -65,7 +76,7 @@ inline void dump_draft_trace(const Model& model) {
     check(cudaMemcpy(host.data(), tensor, count * sizeof(BF), cudaMemcpyDeviceToHost));
     std::cout.write(reinterpret_cast<const char*>(host.data()), count * sizeof(BF));
   };
-  for (int row = 0; row <= int(ids.size()); ++row) {
+  for (int row = 0; row < trace_rows; ++row) {
     bool from_target = row < int(ids.size());
     if (from_target) {
       target.step(ids[row], true);

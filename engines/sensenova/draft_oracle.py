@@ -20,8 +20,13 @@ EOS = [248044, 248046]
 
 def read_trace(path):
     with path.open("rb") as stream:
-        for _ in range(5):
-            ids = HEADER.unpack(stream.read(HEADER.size))
+        for _ in range(6):
+            header = stream.read(HEADER.size)
+            if not header:
+                break
+            if len(header) != HEADER.size:
+                raise ValueError("Incomplete draft trace header")
+            ids = HEADER.unpack(header)
             tensors = {}
             for name, count in WIDTHS.items():
                 words = np.frombuffer(stream.read(2 * count), dtype="<u2").copy()
@@ -30,7 +35,7 @@ def read_trace(path):
                 tensors[name] = torch.from_numpy(words).view(torch.bfloat16)
             yield ids, tensors
         if stream.read(1):
-            raise ValueError("Unexpected data after the fifth draft row")
+            raise ValueError("Unexpected data after the third proposal")
 
 
 def rms(x, weight):
@@ -53,6 +58,8 @@ def mat(weight, vector):
 
 def check(path, checkpoint):
     records = list(read_trace(path))
+    if len(records) not in (5, 6):
+        raise ValueError("Expected a draft trace through the second or third proposal")
     with safe_open(checkpoint, framework="pt", device="cpu") as weights:
         embedding = weights.get_slice("model.language_model.embed_tokens.weight")
         target_norm = weights.get_tensor("model.language_model.norm.weight")
@@ -81,8 +88,8 @@ def check(path, checkpoint):
                 raise ValueError("Prompt did not pair each hidden with the next known input ID")
             if row == 3 and draft_id != target_next:
                 raise ValueError("Final prompt hidden did not pair with the first generated ID")
-            if row == 4 and (target_id != -1 or draft_id != records[row - 1][0][-1]):
-                raise ValueError("Second proposal did not use the first proposal ID and draft hidden")
+            if row >= 4 and (target_id != -1 or draft_id != records[row - 1][0][-1]):
+                raise ValueError("Recursive proposal did not use the previous proposal ID and draft hidden")
             if row < 4:
                 compare("target_norm", rms(observed["target_raw"], target_norm), observed["target_norm"])
                 previous_hidden = observed["target_norm"]
@@ -128,9 +135,12 @@ def check(path, checkpoint):
             top = torch.argsort(greedy, descending=True, stable=True)[:5].tolist()
             if top[0] != header[-1]:
                 raise ValueError(f"Draft greedy winner differs at position {position}: {top} vs {header[-1]}")
+            actual = observed["logits"].float()
+            actual[EOS] = -torch.inf
+            top_two = torch.topk(actual, 2).values
             print(json.dumps(dict(zip(
                 ("target_id", "target_next", "draft_id", "rope_position", "cache_begin", "cache_end", "winner"),
-                header)) | {"oracle_top5": top}))
+                header)) | {"oracle_top5": top, "native_top1_top2_margin": float(top_two[0] - top_two[1])}))
         print(json.dumps({"max_relative_l2": maximum_error}))
 
 

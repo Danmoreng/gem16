@@ -30,9 +30,12 @@ __device__ inline float decode_scale(uint8_t byte) {
 }
 
 // PTX f8f6f4 operands carry each E2M1 nibble in bits [5:2] of a byte.
-__device__ inline unsigned fragment(const uint8_t* bytes) {
-  unsigned x = *reinterpret_cast<const uint16_t*>(bytes);
+__device__ inline unsigned fragment_bits(unsigned x) {
   return ((x & 0xf) << 2) | ((x & 0xf0) << 6) | ((x & 0xf00) << 10) | ((x & 0xf000) << 14);
+}
+
+__device__ inline unsigned fragment(const uint8_t* bytes) {
+  return fragment_bits(*reinterpret_cast<const uint16_t*>(bytes));
 }
 
 template <int tokens = 1, bool cutlass_layout = false>
@@ -60,15 +63,44 @@ __global__ void project(Matrix m, const uint8_t* activation, const uint8_t* acti
       scales0 = m.blocks + base * 4;
       scales8 = scales0 + blocks * 8 * 4;
     }
+    unsigned scale_word0 = 0, scale_word8 = 0;
+    if constexpr (cutlass_layout) {
+      scale_word0 = *reinterpret_cast<const unsigned*>(scales0);
+      scale_word8 = *reinterpret_cast<const unsigned*>(scales8);
+    }
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
       int group = 2 * half;
-      auto weights0 = row0 + half * 16 + 2 * quarter;
-      auto weights8 = row8 + half * 16 + 2 * quarter;
-      unsigned w0 = fragment(weights0), w1 = fragment(weights8);
-      unsigned w2 = fragment(weights0 + 8), w3 = fragment(weights8 + 8);
-      float s00 = decode_scale(scales0[group]), s01 = decode_scale(scales0[group + 1]);
-      float s80 = decode_scale(scales8[group]), s81 = decode_scale(scales8[group + 1]);
+      unsigned w0, w1, w2, w3;
+      if constexpr (cutlass_layout) {
+        // A quartet uses both halves of the aligned 16-byte stripe for one weight row.
+        const auto packed0 = *reinterpret_cast<const uint4*>(row0 + half * 16);
+        const auto packed8 = *reinterpret_cast<const uint4*>(row8 + half * 16);
+        int shift = (quarter % 2) * 16;
+        w0 = fragment_bits((quarter < 2 ? packed0.x : packed0.y) >> shift);
+        w1 = fragment_bits((quarter < 2 ? packed8.x : packed8.y) >> shift);
+        w2 = fragment_bits((quarter < 2 ? packed0.z : packed0.w) >> shift);
+        w3 = fragment_bits((quarter < 2 ? packed8.z : packed8.w) >> shift);
+      } else {
+        auto weights0 = row0 + half * 16 + 2 * quarter;
+        auto weights8 = row8 + half * 16 + 2 * quarter;
+        w0 = fragment(weights0);
+        w1 = fragment(weights8);
+        w2 = fragment(weights0 + 8);
+        w3 = fragment(weights8 + 8);
+      }
+      float s00, s01, s80, s81;
+      if constexpr (cutlass_layout) {
+        s00 = decode_scale(scale_word0 >> (8 * group));
+        s01 = decode_scale(scale_word0 >> (8 * (group + 1)));
+        s80 = decode_scale(scale_word8 >> (8 * group));
+        s81 = decode_scale(scale_word8 >> (8 * (group + 1)));
+      } else {
+        s00 = decode_scale(scales0[group]);
+        s01 = decode_scale(scales0[group + 1]);
+        s80 = decode_scale(scales8[group]);
+        s81 = decode_scale(scales8[group + 1]);
+      }
 #pragma unroll
       for (int g = 0; g < groups; ++g) {
         // Adjacent MMA output columns select separately scaled 16-value halves.
