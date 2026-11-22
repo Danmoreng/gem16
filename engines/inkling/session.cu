@@ -55,6 +55,21 @@ __device__ float inverse_rms(const float* x, float* scratch) {
   float sum = block_sum(((sums[0] + sums[1]) + sums[2]) + sums[3], scratch);
   return rsqrtf(__fadd_rn(__fmul_rn(sum, 1.f / H), 1.e-6f));
 }
+// Copy a bounded set of token IDs into the launch arguments to keep embedding
+// lookup and normalization device-resident without an asynchronous host buffer.
+struct PromptIds {
+  int values[64];
+};
+__global__ void embed_rows(Matrix m, PromptIds ids, const BFloat* norm, Frame* frames) {
+  int row = blockIdx.x, token = ids.values[row];
+  auto weights = static_cast<const __nv_fp8_e4m3*>(m.data) + size_t(token) * H;
+  float scale = float(static_cast<const BFloat*>(m.scales)[token]);
+  __shared__ float hidden[H], scratch[512];
+  for (int i = threadIdx.x; i < H; i += blockDim.x) hidden[i] = bf(float(weights[i]) * scale);
+  __syncthreads();
+  float inv = inverse_rms(hidden, scratch);
+  for (int i = threadIdx.x; i < H; i += blockDim.x) frames[row].h[i] = bf(hidden[i] * inv * float(norm[i]));
+}
 __global__ void rms(const float* x, const BFloat* weight, float* y, bool rounded) {
   x = frame_row(x);
   y = frame_row(y);
@@ -596,9 +611,18 @@ struct Session::Impl {
   }
   void chunk(std::span<const int> ids, bool output, LogitObserver observer = nullptr, void* context = nullptr) {
     const int rows = static_cast<int>(ids.size());
-    for (int row = 0; row < rows; ++row) {
-      embed<<<18, 128, 0, stream>>>(embedding, ids[row], frames[row].h, capture_step);
-      rms<<<1, 512, 0, stream>>>(frames[row].h, embed_norm, frames[row].h, true);
+    if (rows > 1 && plan.backend == PrefillBackend::tensor_k3) {
+      for (int first = 0; first < rows; first += 64) {
+        PromptIds packed{};
+        int count = std::min(64, rows - first);
+        std::copy_n(ids.data() + first, count, packed.values);
+        embed_rows<<<count, 512, 0, stream>>>(embedding, packed, embed_norm, frames + first);
+      }
+    } else {
+      for (int row = 0; row < rows; ++row) {
+        embed<<<18, 128, 0, stream>>>(embedding, ids[row], frames[row].h, capture_step);
+        rms<<<1, 512, 0, stream>>>(frames[row].h, embed_norm, frames[row].h, true);
+      }
     }
     int depth = 0;
     for (int index = 0; index < 48; ++index) {

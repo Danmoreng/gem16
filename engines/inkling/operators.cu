@@ -79,7 +79,8 @@ __global__ void dense_prefill(Matrix w, const float* input, float* output, bool 
       float2 x = {};
       if (mb + r < rows) {
         const auto* pair = batch_row(input, mb + r, stride) + k + c;
-        x = make_float2(pair[0], pair[1]);
+        x = reinterpret_cast<uintptr_t>(pair) % alignof(float2) == 0 ? *reinterpret_cast<const float2*>(pair)
+                                                                     : make_float2(pair[0], pair[1]);
       }
       *reinterpret_cast<B2*>(a + r * P + c) = __float22bfloat162_rn(x);
     }
@@ -447,6 +448,7 @@ __global__ void rotated_expert(K3 w, int inputs, RoutedWork* work, size_t stride
   __syncthreads();
   auto words = reinterpret_cast<const uint32_t*>(w.codes + size_t(expert) * inputs * 2304 * 3 / 8);
   float accum[m / 16][2][4]{};
+#pragma unroll 4
   for (int k = 0; k < inputs; k += 16) {
     size_t tile = (k / 16) * (2304 / 16) + (ob / 16) + warp;
     uint32_t bits = lane < 24 ? words[tile * 24 + lane] : 0;
