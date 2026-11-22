@@ -59,8 +59,9 @@ __global__ void project_kernel(Matrix w, const float* x, float* y, bool round_ou
   for (int n = lanes / 2; n; n /= 2) sum += __shfl_down_sync(__activemask(), sum, n, lanes);
   if (!lane) y[row] = round_output ? bf(sum) : sum;
 }
-template <bool fp8>
-__global__ void dense_prefill(Matrix w, const float* input, float* output, bool rounded, int rows, size_t stride) {
+template <bool fp8, bool wide_weights = false, bool packed_a = false>
+__global__ void dense_prefill(Matrix w, const float* input, float* output, bool rounded, int rows, size_t stride,
+                              const __nv_bfloat16* packed_input) {
   using namespace nvcuda;
   using B = __nv_bfloat16;
   using B2 = __nv_bfloat162;
@@ -74,29 +75,60 @@ __global__ void dense_prefill(Matrix w, const float* input, float* output, bool 
   for (auto& u : acc)
     for (auto& v : u) wmma::fill_fragment(v, 0.f);
   for (int k = 0; k < w.cols; k += K) {
-    for (int index = threadIdx.x; index < M * K / 2; index += 256) {
-      int r = index / (K / 2), c = 2 * (index % (K / 2));
-      float2 x = {};
-      if (mb + r < rows) {
-        const auto* pair = batch_row(input, mb + r, stride) + k + c;
-        x = reinterpret_cast<uintptr_t>(pair) % alignof(float2) == 0 ? *reinterpret_cast<const float2*>(pair)
-                                                                     : make_float2(pair[0], pair[1]);
+    if constexpr (packed_a) {
+      static_assert(M * K / 8 == 256 && P % 8 == 0);
+      const int r = threadIdx.x / (K / 8), c = 8 * (threadIdx.x % (K / 8));
+      uint4 values{};
+      if (mb + r < rows)
+        values = reinterpret_cast<const uint4*>(packed_input)[((mb + r) * w.cols + k + c) / 8];
+      *reinterpret_cast<uint4*>(a + r * P + c) = values;
+    } else {
+      for (int index = threadIdx.x; index < M * K / 2; index += 256) {
+        int r = index / (K / 2), c = 2 * (index % (K / 2));
+        float2 x = {};
+        if (mb + r < rows) {
+          const auto* pair = batch_row(input, mb + r, stride) + k + c;
+          x = reinterpret_cast<uintptr_t>(pair) % alignof(float2) == 0 ? *reinterpret_cast<const float2*>(pair)
+                                                                       : make_float2(pair[0], pair[1]);
+        }
+        *reinterpret_cast<B2*>(a + r * P + c) = __float22bfloat162_rn(x);
       }
-      *reinterpret_cast<B2*>(a + r * P + c) = __float22bfloat162_rn(x);
     }
-    for (int index = threadIdx.x; index < N * K / 2; index += 256) {
-      int r = index / (K / 2), c = 2 * (index % (K / 2));
-      B2 weight = __floats2bfloat162_rn(0, 0);
+    if constexpr (wide_weights) {
+      static_assert(fp8 && N * K / 16 == 256);
+      const int r = threadIdx.x / (K / 16), c = 16 * (threadIdx.x % (K / 16));
+      uint4 words{};
+      float scale = 1;
       if (nb + r < w.rows) {
-        int at = (nb + r) * w.cols + k + c;
-        if constexpr (fp8) {
-          float2 x = static_cast<float2>(static_cast<const __nv_fp8x2_e4m3*>(w.data)[at / 2]);
-          float scale = float(static_cast<const B*>(w.scales)[nb + r]);
-          weight = __floats2bfloat162_rn(x.x * scale, x.y * scale);
-        } else
-          weight = static_cast<const B2*>(w.data)[at / 2];
+        const int at = (nb + r) * w.cols + k + c;
+        words = static_cast<const uint4*>(w.data)[at / 16];
+        scale = float(static_cast<const B*>(w.scales)[nb + r]);
       }
-      *reinterpret_cast<B2*>(b + r * P + c) = weight;
+      const uint32_t encoded[] = {words.x, words.y, words.z, words.w};
+      auto* dst = reinterpret_cast<B2*>(b + r * P + c);
+#pragma unroll
+      for (int group = 0; group < 4; ++group) {
+        __nv_fp8x4_e4m3 packed;
+        packed.__x = encoded[group];
+        const auto x = static_cast<float4>(packed);
+        dst[group * 2] = __floats2bfloat162_rn(x.x * scale, x.y * scale);
+        dst[group * 2 + 1] = __floats2bfloat162_rn(x.z * scale, x.w * scale);
+      }
+    } else {
+      for (int index = threadIdx.x; index < N * K / 2; index += 256) {
+        int r = index / (K / 2), c = 2 * (index % (K / 2));
+        B2 weight = __floats2bfloat162_rn(0, 0);
+        if (nb + r < w.rows) {
+          int at = (nb + r) * w.cols + k + c;
+          if constexpr (fp8) {
+            float2 x = static_cast<float2>(static_cast<const __nv_fp8x2_e4m3*>(w.data)[at / 2]);
+            float scale = float(static_cast<const B*>(w.scales)[nb + r]);
+            weight = __floats2bfloat162_rn(x.x * scale, x.y * scale);
+          } else
+            weight = static_cast<const B2*>(w.data)[at / 2];
+        }
+        *reinterpret_cast<B2*>(b + r * P + c) = weight;
+      }
     }
     __syncthreads();
     for (int u = 0; u < K; u += 16) {
@@ -599,14 +631,20 @@ void initialize_operators() {
   check_cuda(cudaFuncSetAttribute(k3_tile<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
 }
 void project(Matrix w, const float* x, float* y, bool round_output, int rows, size_t stride, cudaStream_t stream,
-             bool tensor) {
+             bool tensor, const void* packed_input) {
   if (tensor && rows >= 16 && w.rows >= 64 && w.type != Matrix::F32) {
     if (w.cols % 32) throw std::runtime_error("unaligned Inkling Tensor Core projection width");
     auto grid = dim3((w.rows + 127) / 128, (rows + 63) / 64);
-    if (w.type == Matrix::FP8)
-      dense_prefill<true><<<grid, 256, 0, stream>>>(w, x, y, round_output, rows, stride);
+    if (w.type == Matrix::FP8 && reinterpret_cast<uintptr_t>(w.data) % alignof(uint4) == 0) {
+      if (packed_input)
+        dense_prefill<true, true, true><<<grid, 256, 0, stream>>>(
+            w, x, y, round_output, rows, stride, static_cast<const __nv_bfloat16*>(packed_input));
+      else
+        dense_prefill<true, true><<<grid, 256, 0, stream>>>(w, x, y, round_output, rows, stride, nullptr);
+    } else if (w.type == Matrix::FP8)
+      dense_prefill<true><<<grid, 256, 0, stream>>>(w, x, y, round_output, rows, stride, nullptr);
     else
-      dense_prefill<false><<<grid, 256, 0, stream>>>(w, x, y, round_output, rows, stride);
+      dense_prefill<false><<<grid, 256, 0, stream>>>(w, x, y, round_output, rows, stride, nullptr);
     return;
   }
 

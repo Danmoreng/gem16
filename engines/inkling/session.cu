@@ -33,6 +33,15 @@ struct Frame {
   float q[3072], k[1024], v[1024], relative[384], sinks[24], gate[3072];
   float2 attention_norm[24];
 };
+__global__ void pack_projection_input(const Frame* frames, __nv_bfloat162* packed, int rows) {
+  static_assert(H % 8 == 0 && offsetof(Frame, input) % alignof(float2) == 0 && alignof(Frame) >= alignof(float2));
+  const int index = blockIdx.x * blockDim.x + threadIdx.x;
+  if (index >= rows * (H / 8)) return;
+  const int row = index / (H / 8), pair = (index % (H / 8)) * 4;
+  const auto* input = reinterpret_cast<const float2*>(frames[row].input[0]) + pair;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) packed[index * 4 + j] = __float22bfloat162_rn(input[j]);
+}
 template <class T>
 __device__ T* frame_row(T* p) {
   return p + size_t(blockIdx.z) * (sizeof(Frame) / sizeof(T));
@@ -366,8 +375,9 @@ struct Session::Impl {
     }
     check_cuda(cudaMemcpyAsync(dst, src, H * sizeof(float), cudaMemcpyDeviceToDevice, stream));
   }
-  void project(Matrix m, const float* x, float* y, bool rounded = true, int rows = 1, size_t stride = 0) {
-    inkling::project(m, x, y, rounded, rows, stride, stream, plan.backend == PrefillBackend::tensor_k3);
+  void project(Matrix m, const float* x, float* y, bool rounded = true, int rows = 1, size_t stride = 0,
+               const void* packed_input = nullptr) {
+    inkling::project(m, x, y, rounded, rows, stride, stream, plan.backend == PrefillBackend::tensor_k3, packed_input);
   }
   Impl(Checkpoint& model, int capacity, PrefillBackend backend, DecodeBackend decode)
       : resident(model, Plan(capacity, backend)), plan(resident.plan), decode_backend(decode) {
@@ -389,6 +399,10 @@ struct Session::Impl {
     scores = reinterpret_cast<float*>(frames + plan.chunk_rows);
     attention_partials = scores + plan.prefill_score_bytes() / sizeof(float);
     packed_activations = reinterpret_cast<uint4*>(attention_partials + p.prefill_partial_bytes() / sizeof(float));
+    if (backend == PrefillBackend::tensor_k3 && plan.chunk_rows >= 16 &&
+        (size_t(plan.chunk_rows) * H * sizeof(BFloat) > p.packed_activation_bytes() ||
+         reinterpret_cast<uintptr_t>(packed_activations) % alignof(uint4) != 0))
+      throw std::runtime_error("projection activation workspace too small or unaligned");
     if (padding + p.packed_activation_bytes() + p.prefill_partial_bytes() + sizeof(Work) +
             prefill_frame_bytes(plan.chunk_rows) + p.prefill_score_bytes() >
         p.work_bytes)
@@ -441,10 +455,16 @@ struct Session::Impl {
   }
   void project_attention(const Layer& layer, int rows) {
     auto f = frames;
-    project(layer.q, f->input[0], f->q, true, rows, sizeof(Frame));
-    project(layer.rel, f->input[0], f->relative, true, rows, sizeof(Frame));
+    __nv_bfloat162* packed_query = nullptr;
+    if (rows >= 16 && plan.backend == PrefillBackend::tensor_k3) {
+      // Query-side projections end before attention and K3 reuse this scratch.
+      packed_query = reinterpret_cast<__nv_bfloat162*>(packed_activations);
+      pack_projection_input<<<(rows * (H / 8) + 255) / 256, 256, 0, stream>>>(f, packed_query, rows);
+    }
+    project(layer.q, f->input[0], f->q, true, rows, sizeof(Frame), packed_query);
+    project(layer.rel, f->input[0], f->relative, true, rows, sizeof(Frame), packed_query);
     project(layer.sink, f->input[0], f->sinks, true, rows, sizeof(Frame));
-    project(layer.gate, f->input[0], f->gate, true, rows, sizeof(Frame));
+    project(layer.gate, f->input[0], f->gate, true, rows, sizeof(Frame), packed_query);
     project(layer.k, f->input[1], f->k, true, rows, sizeof(Frame));
     project(layer.v, f->input[2], f->v, true, rows, sizeof(Frame));
   }
