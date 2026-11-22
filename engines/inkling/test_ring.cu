@@ -16,6 +16,7 @@ using namespace inkling;
 #include "attention.cuh"
 struct Frame {
   float q[3072], relative[384], sinks[24], gate[3072], attended[3072];
+  float2 attention_norm[24];
 };
 #include "prefill_attention.cuh"
 

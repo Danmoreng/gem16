@@ -31,6 +31,7 @@ struct Frame {
   float conv_tmp[H], dyn[32], attended[3072];
   float h[H], residual[H], sub[H], input[4][H], msg[4][H];
   float q[3072], k[1024], v[1024], relative[384], sinks[24], gate[3072];
+  float2 attention_norm[24];
 };
 template <class T>
 __device__ T* frame_row(T* p) {

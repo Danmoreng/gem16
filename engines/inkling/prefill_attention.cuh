@@ -15,6 +15,53 @@ __global__ void prompt_softmax(BFloat* scores, const Frame* frames, int first, i
   int row = first + blockIdx.z, count = min(base + row + 1, slots);
   softmax_row(scores + size_t(blockIdx.z) * pitch, frames[row].sinks + h0, count);
 }
+// Long rows are divided over independent blocks. The fixed-order merge includes
+// the learned sink once in the normalization and excludes it from V.
+__global__ void tile_normalizer(const BFloat* scores, int first, int slots, int base, int pitch, int heads,
+                                float2* workspace) {
+  int row = first + blockIdx.z, head = blockIdx.y, n = min(slots, base + row + 1), k = blockIdx.x * 1024 + threadIdx.x;
+  scores += size_t(blockIdx.z) * pitch + head * n;
+  __shared__ float reduction[256], peak;
+  float v[4], hi = -INFINITY;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    int t = k + 256 * i;
+    v[i] = t < n ? float(scores[t]) : -INFINITY;
+    hi = fmaxf(hi, v[i]);
+  }
+  reduction[threadIdx.x] = hi;
+  for (int step = 128; step; step /= 2) {
+    __syncthreads();
+    if (threadIdx.x < step) reduction[threadIdx.x] = fmaxf(reduction[threadIdx.x], reduction[threadIdx.x + step]);
+  }
+  if (threadIdx.x == 0) peak = isfinite(reduction[0]) ? reduction[0] : 0.f;
+  __syncthreads();
+  float sum = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) sum += expf(v[i] - peak);
+  sum = block_sum(sum, reduction);
+  if (threadIdx.x == 0) workspace[(blockIdx.z * heads + head) * gridDim.x + blockIdx.x] = make_float2(peak, sum);
+}
+__global__ void merge_normalizer(const float2* workspace, Frame* f, int first, int heads, int h0, int blocks) {
+  int row = blockIdx.z, h = blockIdx.x;
+  workspace += (row * heads + h) * blocks;
+  __shared__ float reduce[256], peak;
+  float sink = f[first + row].sinks[h0 + h], hi = sink;
+  for (int t = threadIdx.x; t < blocks; t += 256)
+    if (workspace[t].y != 0) hi = fmaxf(hi, workspace[t].x);
+  reduce[threadIdx.x] = hi;
+  for (int step = 128; step; step /= 2) {
+    __syncthreads();
+    if (threadIdx.x < step) reduce[threadIdx.x] = fmaxf(reduce[threadIdx.x], reduce[threadIdx.x + step]);
+  }
+  if (!threadIdx.x) peak = reduce[0];
+  __syncthreads();
+  float sum = !threadIdx.x ? expf(sink - peak) : 0;
+  for (int t = threadIdx.x; t < blocks; t += 256)
+    if (workspace[t].y != 0) sum += workspace[t].y * expf(workspace[t].x - peak);
+  sum = block_sum(sum, reduce);
+  if (!threadIdx.x) f[first + row].attention_norm[h0 + h] = make_float2(peak, sum);
+}
 __global__ void prompt_merge(const float* parts, Frame* frames, int first, int max_tiles, int heads, int h0) {
   int row = first + blockIdx.z, i = blockIdx.x * 128 + threadIdx.x;
   parts += size_t(blockIdx.z) * max_tiles * heads * 128;
@@ -32,18 +79,20 @@ __global__ void tiled_prompt_scores(const KvRow* history, const KvRow* fresh, in
       key = left + blockIdx.z * 64;
   int last = base + min(q + Q - 1, first + take - 1);
   if (key > last) return;
-  __shared__ __align__(32) float shared[(G * Q * 128 + 64 * 128) / 2];
-  auto queries = reinterpret_cast<BFloat*>(shared), keys = queries + G * Q * 128;
+  __shared__ __align__(32) float shared[(G * Q + 64) * (G == 3 ? 136 : 128) / 2];
+  constexpr int stride = G == 3 ? 136 : 128;
+  auto queries = reinterpret_cast<BFloat*>(shared), keys = queries + G * Q * stride;
   for (int i = threadIdx.x; i < G * Q * 128; i += blockDim.x) {
     int g = i / (Q * 128), r = (i / 128) % Q;
-    queries[i] = __float2bfloat16_rn(q + r < first + take ? frames[q + r].q[(h + g) * 128 + i % 128] : 0);
+    queries[(i / 128) * stride + i % 128] =
+        __float2bfloat16_rn(q + r < first + take ? frames[q + r].q[(h + g) * 128 + i % 128] : 0);
   }
   for (int i = threadIdx.x; i < 64 * 128 / 4; i += blockDim.x) {
     int r = i / 32, c = (i % 32) * 4, at = key + r;
     if (at <= last)
-      unpack4(prompt_key(history, fresh, base, at, slots), 0, h / 3 * 128 + c, keys + r * 128 + c);
+      unpack4(prompt_key(history, fresh, base, at, slots), 0, h / 3 * 128 + c, keys + r * stride + c);
     else
-      *reinterpret_cast<unsigned long long*>(keys + r * 128 + c) = 0;
+      *reinterpret_cast<unsigned long long*>(keys + r * stride + c) = 0;
   }
   __syncthreads();
   wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[G];
@@ -51,11 +100,11 @@ __global__ void tiled_prompt_scores(const KvRow* history, const KvRow* fresh, in
   int warp = threadIdx.x / 32, rm = (warp / 4) * 16, cn = (warp % 4) * 16;
   for (int k = 0; k < 128; k += 16) {
     wmma::fragment<wmma::matrix_b, 16, 16, 16, BFloat, wmma::col_major> b;
-    wmma::load_matrix_sync(b, keys + cn * 128 + k, 128);
+    wmma::load_matrix_sync(b, keys + cn * stride + k, stride);
 #pragma unroll
     for (int g = 0; g < G; ++g) {
       wmma::fragment<wmma::matrix_a, 16, 16, 16, BFloat, wmma::row_major> a;
-      wmma::load_matrix_sync(a, queries + (g * Q + rm) * 128 + k, 128);
+      wmma::load_matrix_sync(a, queries + (g * Q + rm) * stride + k, stride);
       wmma::mma_sync(acc[g], a, b, acc[g]);
     }
   }
@@ -83,39 +132,54 @@ __global__ void tiled_prompt_scores(const KvRow* history, const KvRow* fresh, in
 }
 template <int Q, int G>
 __global__ void tiled_prompt_values(const KvRow* history, const KvRow* fresh, int slots, int base, int first, int take,
-                                    int pitch, int max_tiles, const BFloat* scores, float* partial, int heads, int h0) {
+                                    int pitch, int max_tiles, const BFloat* scores, float* partial, int heads, int h0,
+                                    const Frame* frames) {
   using namespace nvcuda;
   int h = h0 + (blockIdx.y / 2) * G, dim = (blockIdx.y % 2) * 64, q = first + blockIdx.x * Q;
   int left = max(0, base + q - slots + 1), start = left + blockIdx.z * prefill_value_span;
   int last = min(base + min(q + Q - 1, first + take - 1), start + prefill_value_span - 1);
-  __shared__ __align__(
-      32) float shared[(G * Q * 64 > (G * Q * 32 + 32 * 64) / 2) ? G * Q * 64 : (G * Q * 32 + 32 * 64) / 2];
-  auto prob = reinterpret_cast<BFloat*>(shared), values = prob + G * Q * 32;
+  constexpr int pstride = G == 3 ? 40 : 32, vstride = G == 3 ? 72 : 64;
+  constexpr int operand_words = (G * Q * pstride + 32 * vstride) / 2;
+  constexpr int result_words = G * Q * 64;
+  __shared__ __align__(32) float shared[operand_words > result_words ? operand_words : result_words];
+  auto prob = reinterpret_cast<BFloat*>(shared), values = prob + G * Q * pstride;
+  __shared__ float2 norms[G * Q];
+  if constexpr (G == 3) {
+    int i = threadIdx.x;
+    if (i < G * Q && q + i % Q < first + take) norms[i] = frames[q + i % Q].attention_norm[h + i / Q];
+    __syncthreads();
+  }
   wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[G];
   for (auto& v : acc) wmma::fill_fragment(v, 0.f);
   int warp = threadIdx.x / 32, rm = (warp / 4) * 16, cn = (warp % 4) * 16;
   for (int k = start; k <= last; k += 32) {
     for (int i = threadIdx.x; i < G * Q * 32; i += blockDim.x) {
       int g = i / (Q * 32), row = q + (i / 32) % Q, dist = base + row - k - i % 32, count = min(base + row + 1, slots);
-      prob[i] = (row < first + take && dist >= 0 && dist < count)
-                    ? scores[size_t(row - first) * pitch + (h + g - h0) * count + count - 1 - dist]
-                    : __float2bfloat16_rn(0);
+      BFloat p = __float2bfloat16_rn(0);
+      if (row < first + take && dist >= 0 && dist < count) {
+        p = scores[size_t(row - first) * pitch + (h + g - h0) * count + count - 1 - dist];
+        if constexpr (G == 3) {
+          float2 norm = norms[i / 32];
+          p = __float2bfloat16_rn(expf(float(p) - norm.x) / norm.y);
+        }
+      }
+      prob[(i / 32) * pstride + i % 32] = p;
     }
     for (int i = threadIdx.x; i < 32 * 64 / 4; i += blockDim.x) {
       int r = i / 16, c = (i % 16) * 4, at = k + r;
       if (at <= last)
-        unpack4(prompt_key(history, fresh, base, at, slots), 1, h / 3 * 128 + dim + c, values + r * 64 + c);
+        unpack4(prompt_key(history, fresh, base, at, slots), 1, h / 3 * 128 + dim + c, values + r * vstride + c);
       else
-        *reinterpret_cast<unsigned long long*>(values + r * 64 + c) = 0;
+        *reinterpret_cast<unsigned long long*>(values + r * vstride + c) = 0;
     }
     __syncthreads();
     for (int u = 0; u < 32; u += 16) {
       wmma::fragment<wmma::matrix_b, 16, 16, 16, BFloat, wmma::row_major> b;
-      wmma::load_matrix_sync(b, values + u * 64 + cn, 64);
+      wmma::load_matrix_sync(b, values + u * vstride + cn, vstride);
 #pragma unroll
       for (int g = 0; g < G; ++g) {
         wmma::fragment<wmma::matrix_a, 16, 16, 16, BFloat, wmma::row_major> a;
-        wmma::load_matrix_sync(a, prob + (g * Q + rm) * 32 + u, 32);
+        wmma::load_matrix_sync(a, prob + (g * Q + rm) * pstride + u, pstride);
         wmma::mma_sync(acc[g], a, b, acc[g]);
       }
     }
@@ -142,9 +206,17 @@ void launch_prompt_band(KvRow* history, const KvRow* fresh, int slots, int base,
   tiled_prompt_scores<Queries, group>
       <<<dim3((take + Queries - 1) / Queries, heads / group, (max_count + Queries - 1 + 63) / 64), 8 * Queries, 0,
          stream>>>(history, fresh, slots, base, first, take, pitch, f, profile, rounded_scores, h0);
-  prompt_softmax<<<dim3(heads, 1, take), threads, 0, stream>>>(rounded_scores, f, first, base, slots, pitch, h0);
+  if constexpr (group == 3) {
+    int blocks = (max_count + 1023) / 1024;
+    auto stats = reinterpret_cast<float2*>(partials);
+    tile_normalizer<<<dim3(blocks, heads, take), 256, 0, stream>>>(rounded_scores, first, slots, base, pitch, heads,
+                                                                   stats);
+    merge_normalizer<<<dim3(heads, 1, take), 256, 0, stream>>>(stats, f, first, heads, h0, blocks);
+  } else {
+    prompt_softmax<<<dim3(heads, 1, take), threads, 0, stream>>>(rounded_scores, f, first, base, slots, pitch, h0);
+  }
   tiled_prompt_values<Queries, group>
       <<<dim3((take + Queries - 1) / Queries, heads / group * 2, tiles), 8 * Queries, 0, stream>>>(
-          history, fresh, slots, base, first, take, pitch, tiles, rounded_scores, partials, heads, h0);
+          history, fresh, slots, base, first, take, pitch, tiles, rounded_scores, partials, heads, h0, f);
   prompt_merge<<<dim3(heads, 1, take), 128, 0, stream>>>(partials, f, first, tiles, heads, h0);
 }
