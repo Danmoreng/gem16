@@ -1,4 +1,6 @@
 #pragma once
+#include <span>
+
 #include "native_checkpoint.h"
 
 namespace inkling {
@@ -45,6 +47,8 @@ void initialize_operators();
 void project_forget_gain(Matrix forget, Matrix gain, const float* x, float* f, float* g, cudaStream_t stream);
 void project_controller_down(const Matrix (&weights)[3], const float* x, float* rank, cudaStream_t stream);
 void project_controller_down(Matrix weights, const float* x, float* rank, cudaStream_t stream);
+void project_controller_down_prefill(std::span<const Matrix> weights, const void* packed_input, float* rank, int rows,
+                                     size_t stride, cudaStream_t stream);
 // The optional BF16 input has contiguous rows of matrix.cols elements.
 void project(Matrix matrix, const float* x, float* y, bool round_output = true, int rows = 1, size_t stride = 0,
              cudaStream_t stream = 0, bool tensor = false, const void* packed_input = nullptr);

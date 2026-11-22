@@ -102,6 +102,59 @@ __global__ void project_controller_down_kernel(ControllerDownWeights weights, co
   for (int n = lanes / 2; n; n /= 2) sum += __shfl_down_sync(0xffffffff, sum, n);
   if (!lane) output[group * rows + row] = bf(sum);
 }
+template <int M, bool wide_weights>
+__global__ void controller_down_prefill(ControllerDownWeights weights, const __nv_bfloat16* packed_input, float* output,
+                                        int rows, size_t stride) {
+  using namespace nvcuda;
+  using B = __nv_bfloat16;
+  constexpr int N = 64, K = M == 16 ? 128 : 64, P = K + 8, cols = 4608, threads = 128;
+  constexpr int warp_columns = M == 16 ? 16 : 32, column_warps = N / warp_columns;
+  __shared__ __align__(32) float shared[(M + N) * P / 2];
+  auto* a = reinterpret_cast<B*>(shared);
+  auto* b = a + M * P;
+  const int group = blockIdx.y, first = blockIdx.x * M;
+  const auto* x = reinterpret_cast<const uint4*>(packed_input + group * rows * cols);
+  const auto* w = static_cast<const B*>(weights.data[group]);
+  const int warp = threadIdx.x / 32, wm = (warp / column_warps) * 16, wn = (warp % column_warps) * warp_columns;
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[warp_columns / 16];
+  for (auto& tile : acc) wmma::fill_fragment(tile, 0.f);
+  for (int k = 0; k < cols; k += K) {
+    for (int i = threadIdx.x; i < M * K / 8; i += threads) {
+      const int r = i / (K / 8), c = (i % (K / 8)) * 8;
+      uint4 values{};
+      if (first + r < rows) values = x[((first + r) * cols + k + c) / 8];
+      *reinterpret_cast<uint4*>(a + r * P + c) = values;
+    }
+    for (int i = threadIdx.x; i < N * K / 8; i += threads) {
+      const int r = i / (K / 8), c = (i % (K / 8)) * 8;
+      auto* tile = b + r * P + c;
+      const auto* weight = w + r * cols + k + c;
+      if constexpr (wide_weights) {
+        *reinterpret_cast<uint4*>(tile) = *reinterpret_cast<const uint4*>(weight);
+      } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) tile[j] = weight[j];
+      }
+    }
+    __syncthreads();
+    // Keep the sequence of 16-wide FP32 MMA updates for every result.
+    for (int u = 0; u < K; u += 16) {
+      wmma::fragment<wmma::matrix_a, 16, 16, 16, B, wmma::row_major> ar;
+      wmma::load_matrix_sync(ar, a + wm * P + u, P);
+      for (int n = 0; n < warp_columns / 16; ++n) {
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, B, wmma::col_major> br;
+        wmma::load_matrix_sync(br, b + (wn + n * 16) * P + u, P);
+        wmma::mma_sync(acc[n], ar, br, acc[n]);
+      }
+    }
+    __syncthreads();
+  }
+  for (int n = 0; n < warp_columns / 16; ++n)
+    wmma::store_matrix_sync(shared + wm * N + wn + n * 16, acc[n], N, wmma::mem_row_major);
+  __syncthreads();
+  for (int i = threadIdx.x; i < M * N; i += threads)
+    if (first + i / N < rows) batch_row(output, first + i / N, stride)[group * N + i % N] = bf(shared[i]);
+}
 template <bool fp8, bool wide_weights = false, bool packed_a = false>
 __global__ void dense_prefill(Matrix w, const float* input, float* output, bool rounded, int rows, size_t stride,
                               const __nv_bfloat16* packed_input) {
@@ -687,6 +740,30 @@ void project_controller_down(const Matrix (&weights)[3], const float* x, float* 
 void project_controller_down(Matrix weights, const float* x, float* rank, cudaStream_t stream) {
   const ControllerDownWeights matrices{{controller_down_data(weights), nullptr, nullptr}};
   project_controller_down_kernel<<<32, 64, 0, stream>>>(matrices, x, rank);
+}
+void project_controller_down_prefill(std::span<const Matrix> weights, const void* packed_input, float* rank, int rows,
+                                     size_t stride, cudaStream_t stream) {
+  if (weights.size() != 1 && weights.size() != 3)
+    throw std::runtime_error("unsupported Inkling controller group");
+  ControllerDownWeights matrices{};
+  bool aligned = true;
+  for (size_t i = 0; i < weights.size(); ++i) {
+    matrices.data[i] = controller_down_data(weights[i]);
+    aligned &= reinterpret_cast<uintptr_t>(matrices.data[i]) % alignof(uint4) == 0;
+  }
+  const auto* input = static_cast<const __nv_bfloat16*>(packed_input);
+  auto launch = [&]<int tile_rows>() {
+    const dim3 grid((rows + tile_rows - 1) / tile_rows, weights.size());
+    if (aligned)
+      controller_down_prefill<tile_rows, true><<<grid, 128, 0, stream>>>(matrices, input, rank, rows, stride);
+    else
+      controller_down_prefill<tile_rows, false><<<grid, 128, 0, stream>>>(matrices, input, rank, rows, stride);
+  };
+  // With only the FFN matrix, split the prompt into more independent blocks.
+  if (weights.size() == 1)
+    launch.template operator()<16>();
+  else
+    launch.template operator()<32>();
 }
 void project(Matrix w, const float* x, float* y, bool round_output, int rows, size_t stride, cudaStream_t stream,
              bool tensor, const void* packed_input) {

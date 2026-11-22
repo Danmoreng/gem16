@@ -94,6 +94,14 @@ __global__ void rms(const float* x, const BFloat* weight, float* y, bool rounded
     y[i] = rounded ? bf(v) : v;
   }
 }
+__global__ void pack_controller_inputs(const Frame* frames, BFloat* packed, int first, int rows) {
+  __shared__ float scratch[512];
+  const int group = blockIdx.y, row = blockIdx.z, controller = first + group, message = blockIdx.x;
+  const auto* x = message ? frames[row].msg[controller] : frames[row].input[controller];
+  auto* y = packed + ((group * rows + row) * 2 + message) * H;
+  const float scale = inverse_rms(x, scratch);
+  for (int i = threadIdx.x; i < H; i += blockDim.x) y[i] = __float2bfloat16_rn(x[i] * scale);
+}
 __global__ void head_norm(float* x, const BFloat* weight, int dim, float threshold, float log_scale,
                           const float* dynamic_scale = nullptr, int base = -1) {
   x = frame_row(x);
@@ -171,6 +179,9 @@ struct Blas {
   Blas() { check_blas(cublasCreate(&handle)); }
   ~Blas() { cublasDestroy(handle); }
 };
+__device__ float mix_gate(float x, float msg, float forget, float gain) {
+  return __fmul_rn(1.f - tanhf(forget), x) + __fmul_rn(tanhf(gain), msg);
+}
 __global__ void gate_mix(float* x, const float* msg, const float* forget, const float* gain) {
   x = frame_row(x);
   msg = frame_row(msg);
@@ -178,7 +189,18 @@ __global__ void gate_mix(float* x, const float* msg, const float* forget, const 
   gain = frame_row(gain);
 
   int i = blockIdx.x * 128 + threadIdx.x;
-  x[i] = __fmul_rn(1.f - tanhf(forget[i]), x[i]) + __fmul_rn(tanhf(gain[i]), msg[i]);
+  x[i] = mix_gate(x[i], msg[i], forget[i], gain[i]);
+}
+__global__ void gate_mix_norm(float* x, const float* msg, const float* forget, const float* gain, const BFloat* weight) {
+  x = frame_row(x);
+  msg = frame_row(msg);
+  forget = frame_row(forget);
+  gain = frame_row(gain);
+  __shared__ float mixed[H], scratch[512];
+  for (int i = threadIdx.x; i < H; i += blockDim.x) mixed[i] = mix_gate(x[i], msg[i], forget[i], gain[i]);
+  __syncthreads();
+  const float scale = inverse_rms(mixed, scratch);
+  for (int i = threadIdx.x; i < H; i += blockDim.x) x[i] = bf(mixed[i] * scale * float(weight[i]));
 }
 __global__ void short_conv(float* x, BFloat* history, int width, int pos, const BFloat* weights, const float* dyn,
                            const int* dynamic_pos) {
@@ -407,7 +429,7 @@ struct Session::Impl {
     attention_partials = scores + plan.prefill_score_bytes() / sizeof(float);
     packed_activations = reinterpret_cast<uint4*>(attention_partials + p.prefill_partial_bytes() / sizeof(float));
     if (backend == PrefillBackend::tensor_k3 && plan.chunk_rows >= 16 &&
-        (size_t(plan.chunk_rows) * H * sizeof(BFloat) > p.packed_activation_bytes() ||
+        (size_t(plan.chunk_rows) * 3 * 2 * H * sizeof(BFloat) > p.packed_activation_bytes() ||
          reinterpret_cast<uintptr_t>(packed_activations) % alignof(uint4) != 0))
       throw std::runtime_error("projection activation workspace too small or unaligned");
     if (padding + p.packed_activation_bytes() + p.prefill_partial_bytes() + sizeof(Work) +
@@ -422,10 +444,13 @@ struct Session::Impl {
   ~Impl() {
     if (host_id) cudaFreeHost(host_id);
   }
-  void read_bank(Stack stack, const float* query, float* out, int queries = 1, int rows = 1) {
-    const int width = stack.count >= 4 ? 128 : stack.count >= 2 ? 256 : 512;
+  void read_bank(Stack stack, const float* query, float* out, int queries = 1, int rows = 1,
+                 bool already_normalized = false) {
     auto f = frames;
-    normalize_stack<<<dim3(stack.count, 1, rows), width, 0, stream>>>(stack, f->normalized[0]);
+    if (!already_normalized) {
+      const int width = stack.count >= 4 ? 128 : stack.count >= 2 ? 256 : 512;
+      normalize_stack<<<dim3(stack.count, 1, rows), width, 0, stream>>>(stack, f->normalized[0]);
+    }
     const float one = 1, zero = 0;
     if (queries == 1) {
       bank_dot<<<dim3(9, stack.count, rows), 128, 0, stream>>>(f->normalized[0], query, f->dot_parts);
@@ -450,7 +475,8 @@ struct Session::Impl {
                                            sizeof(Frame) / 4, &zero, out, H, sizeof(Frame) / 4, rows));
     }
   }
-  void mix_output(GateWeights control, float* input, const float* msg, const float* rank, int rows, bool decode) {
+  void mix_output(GateWeights control, float* input, const float* msg, const float* rank, int rows, bool decode,
+                  const BFloat* normalization = nullptr) {
     const auto f = frames;
     if (decode)
       project_forget_gain(control.forget, control.gain, rank, f->forget, f->gain, stream);
@@ -458,7 +484,10 @@ struct Session::Impl {
       project(control.forget, rank, f->forget, false, rows, sizeof(Frame));
       project(control.gain, rank, f->gain, false, rows, sizeof(Frame));
     }
-    gate_mix<<<dim3(18, 1, rows), 128, 0, stream>>>(input, msg, f->forget, f->gain);
+    if (normalization)
+      gate_mix_norm<<<dim3(1, 1, rows), 512, 0, stream>>>(input, msg, f->forget, f->gain, normalization);
+    else
+      gate_mix<<<dim3(18, 1, rows), 128, 0, stream>>>(input, msg, f->forget, f->gain);
   }
   void mix(GateWeights control, float* input, const float* msg, int rows, bool decode) {
     auto f = frames;
@@ -470,6 +499,12 @@ struct Session::Impl {
     else
       project(control.down, f->concat, f->rank, true, rows, sizeof(Frame));
     mix_output(control, input, msg, f->rank, rows, decode);
+  }
+  void controller_down_rows(std::span<const Matrix> weights, int first, float* rank, int rows) {
+    // The following attention or FFN may reclaim these activations immediately.
+    auto* packed = reinterpret_cast<BFloat*>(packed_activations);
+    pack_controller_inputs<<<dim3(2, weights.size(), rows), 512, 0, stream>>>(frames, packed, first, rows);
+    project_controller_down_prefill(weights, packed, rank, rows, sizeof(Frame), stream);
   }
   void project_attention(const Layer& layer, int rows) {
     auto f = frames;
@@ -589,6 +624,7 @@ struct Session::Impl {
       copy_hidden(f->h, bank->pre, rows);
     }
     bool messages = index >= 18 && index < 42;
+    const bool tensor_controls = messages && rows >= 16 && plan.backend == PrefillBackend::tensor_k3;
     bool full = plan.visits[index].layer % 6 == 5;
     Stack stack{};
     for (int j = 0; j < depth; ++j) stack.states[stack.count++] = bank->history[j];
@@ -607,7 +643,8 @@ struct Session::Impl {
       Stack previous{{bank->previous[0], bank->previous[1]}, 2};
       read_bank(previous, layer.query_mlp_messages, f->msg[0], 2, rows);
       copy_hidden(f->msg[3], f->msg[1], rows);
-      read_bank(previous, layer.kv_messages, f->msg[1], 2, rows);
+      // Both controller pairs read the same unchanged previous-pass activations.
+      read_bank(previous, layer.kv_messages, f->msg[1], 2, rows, tensor_controls);
     }
     ControllerInputs* controls = nullptr;
     if (messages && decode) {
@@ -620,8 +657,15 @@ struct Session::Impl {
         down[j] = layer.control[j].down;
       }
       project_controller_down(down, controls->concat[0], controls->rank[0], stream);
+    } else if (tensor_controls) {
+      const Matrix down[] = {layer.control[0].down, layer.control[1].down, layer.control[2].down};
+      controller_down_rows(down, 0, f->concat, rows);
     }
     for (int j = 0; j < 3; ++j) {
+      if (tensor_controls) {
+        mix_output(layer.control[j], f->input[j], f->msg[j], f->concat + j * 64, rows, false, layer.norms[j]);
+        continue;
+      }
       if (controls)
         mix_output(layer.control[j], f->input[j], f->msg[j], controls->rank[j], 1, true);
       else if (messages)
@@ -640,7 +684,16 @@ struct Session::Impl {
     for (int j = 0; j < depth; ++j) stack.states[j] = bank->history[j];
     stack.states[stack.count++] = f->residual;
     read_bank(stack, layer.mlp_query, f->input[3], 1, rows);
-    if (messages) mix(layer.control[3], f->input[3], f->msg[3], rows, decode);
+    if (messages) {
+      if (rows >= 16 && plan.backend == PrefillBackend::tensor_k3) {
+        const auto& control = layer.control[3];
+        controller_down_rows(std::span(&control.down, 1), 3, f->rank, rows);
+        mix_output(control, f->input[3], f->msg[3], f->rank, rows, false, layer.mlp_norm);
+        return;
+      } else {
+        mix(layer.control[3], f->input[3], f->msg[3], rows, decode);
+      }
+    }
     rms<<<dim3(1, 1, rows), 512, 0, stream>>>(f->input[3], layer.mlp_norm, f->input[3], true);
   }
   void finish_visit(int index, const Layer& layer, Frame* f, int pos, bool record) {
