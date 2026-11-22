@@ -11,6 +11,7 @@ from tools.benchmark_server import TelemetrySampler, percentile
 
 def measure(args):
     binary = args.binary.resolve()
+    warmup = getattr(args, "warmup_prompt", 0)
     ids = args.ids.read_bytes()
     sampler = TelemetrySampler(0.1)
     gpu = subprocess.check_output(["nvidia-smi", "--query-gpu=name,uuid,driver_version,memory.total",
@@ -30,7 +31,8 @@ def measure(args):
                                   str(args.repeats), *(["--fill-final"] if args.fill_final else []),
                                   *(["--tensor-prefill"] if args.tensor_prefill else []),
                                   *(["--direct-k3-decode"] if getattr(args, "direct_k3_decode", False) else []),
-                                  *(["--progress"] if args.progress else [])],
+                                  *(["--progress"] if args.progress else []),
+                                  *(["--warmup-prompt", str(warmup)] if warmup else [])],
                                  executable=f"/proc/self/fd/{fd}", pass_fds=(fd,),
                                  input=ids, stdout=subprocess.PIPE, check=True)
         finally:
@@ -64,5 +66,7 @@ if __name__ == "__main__":
     parser.add_argument("--direct-k3-decode", action="store_true", help="experimental direct K3 contraction in decode")
     parser.add_argument("--progress", action="store_true", help="report synchronized microbatch progress on stderr")
     parser.add_argument("--fill-final", action="store_true", help="consume the final output ID after timed generation")
+    parser.add_argument("--warmup-prompt", type=int, default=0,
+                        help="prime the session with this many prompt IDs and at most four generated IDs")
     parser.add_argument("--repeats", type=int, default=3)
     print(json.dumps(measure(parser.parse_args()), indent=2, allow_nan=False))

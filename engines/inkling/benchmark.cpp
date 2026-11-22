@@ -80,7 +80,7 @@ int main(int argc, char** argv) try {
     throw std::runtime_error(
         "usage: inkling-bench time MODEL CAPACITY OUTPUT REPEATS [--tensor-prefill] [--direct-k3-decode] "
         "[--profile|--profile-prefill|--profile-decode] [--progress] "
-        "[--fill-final]\n"
+        "[--fill-final] [--warmup-prompt TOKENS]\n"
         "       inkling-bench replay|replay-all MODEL CAPACITY LOGITS [CHUNK] [--tensor-prefill]\n"
         "       inkling-bench replay-decode MODEL CAPACITY LOGITS PREFIX [--tensor-prefill] [--direct-k3-decode]; "
         "token IDs on stdin");
@@ -91,6 +91,7 @@ int main(int argc, char** argv) try {
   Profile profile = Profile::none;
   if (!diagnostic && (mode != "time" || argc < 6)) throw std::invalid_argument("invalid benchmark mode");
   size_t chunk = 1;
+  int warmup_prompt = 0;
   int opt = diagnostic ? 5 : 6;
   if (diagnostic && argc > 5 && !std::string_view(argv[5]).starts_with("--")) {
     chunk = positive(argv[5], 1048576);
@@ -103,6 +104,8 @@ int main(int argc, char** argv) try {
       tensor = true;
     else if (flag == "--direct-k3-decode")
       decode_backend = DecodeBackend::direct_k3;
+    else if (!diagnostic && flag == "--warmup-prompt" && !warmup_prompt && opt + 1 < argc)
+      warmup_prompt = positive(argv[++opt], 1048576);
     else if (!diagnostic && flag == "--progress")
       progress = true;
     else if (!diagnostic && flag == "--fill-final")
@@ -125,6 +128,18 @@ int main(int argc, char** argv) try {
   if (diagnostic) {
     replay(session, ids, argv[4], chunk, all, decode);
     return 0;
+  }
+  int warmup_outputs = 0;
+  if (warmup_prompt) {
+    // Prime the same session using a short prefix and its ordinary decode graph.
+    warmup_prompt = std::min(warmup_prompt, int(ids.size()));
+    warmup_outputs = std::min(4, capacity - warmup_prompt + 1);
+    session.prefill(std::span(ids).first(warmup_prompt));
+    int token = session.next_id();
+    for (int n = 1; n < warmup_outputs; ++n) {
+      session.prefill(std::span(&token, 1));
+      token = session.next_id();
+    }
   }
   std::vector<int> generated(outputs);
   std::vector<Clock::time_point> available(outputs);
@@ -172,6 +187,8 @@ int main(int argc, char** argv) try {
               << "\",\"decode_backend\":\"" << decode_backend_name(decode_backend)
               << "\",\"progress_sync\":" << (progress ? "true" : "false")
               << ",\"filled_positions\":" << ids.size() + outputs - (fill_final ? 0 : 1)
+              << ",\"warmup_prompt_tokens\":" << warmup_prompt
+              << ",\"warmup_output_tokens\":" << warmup_outputs
               << ",\"output_tokens\":" << outputs << ",\"prefill_s\":" << seconds(start, prompt_end)
               << ",\"ttft_s\":" << seconds(start, available.front())
               << ",\"decode_s\":" << seconds(available.front(), available.back())
