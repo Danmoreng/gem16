@@ -130,7 +130,7 @@ Plan::Plan(int capacity, PrefillBackend backend)
       backend(backend) {
   require(capacity > 0 && capacity <= 1048576, "capacity outside 1..1048576");
   bank_bytes = chunk_rows * bank_per_row;
-  work_bytes = (size_t(8)<<20) + prefill_score_bytes() + prefill_frame_bytes(chunk_rows) + prefill_partial_bytes();
+  work_bytes = (size_t(8)<<20) + prefill_score_bytes() + prefill_frame_bytes(chunk_rows) + prefill_partial_bytes() + packed_activation_bytes();
   for (int i=0;i<48;++i) {
     int layer = i<6 ? i : i<42 ? 6+(i-6)%12 : i-24;
     int slots = layer%6==5 ? capacity : std::min(capacity,1024);

@@ -62,47 +62,61 @@ __global__ void project_kernel(Matrix w, const float* x, float* y, bool round_ou
 template <bool fp8>
 __global__ void dense_prefill(Matrix w, const float* input, float* output, bool rounded, int rows, size_t stride) {
   using namespace nvcuda;
-  constexpr int bk = 32, pitch = 40;
-  __shared__ __align__(32) float shared[64 * 64];
-  auto a = reinterpret_cast<__nv_bfloat16*>(shared), b = a + 64 * pitch;
-  int m = blockIdx.y * 64, n = blockIdx.x * 64;
-  int warp = threadIdx.x / 32, wm = (warp / 2) * 16, wn = (warp % 2) * 32;
-  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
-  wmma::fill_fragment(acc[0], 0.f);
-  wmma::fill_fragment(acc[1], 0.f);
-  for (int k = 0; k < w.cols; k += bk) {
-    for (int index = threadIdx.x; index < 64 * bk; index += blockDim.x) {
-      int r = index / bk, c = index % bk;
-      float x = m + r < rows && k + c < w.cols ? batch_row(input, m + r, stride)[k + c] : 0;
-      a[r * pitch + c] = __float2bfloat16_rn(x);
-      float weight = 0;
-      if (n + r < w.rows && k + c < w.cols) {
-        int at = (n + r) * w.cols + k + c;
-        if constexpr (fp8)
-          weight = float(static_cast<const __nv_fp8_e4m3*>(w.data)[at]) *
-                   float(static_cast<const __nv_bfloat16*>(w.scales)[n + r]);
-        else
-          weight = float(static_cast<const __nv_bfloat16*>(w.data)[at]);
+  using B = __nv_bfloat16;
+  using B2 = __nv_bfloat162;
+  constexpr int M = 64, N = 128, K = 32, P = 40;
+  __shared__ __align__(32) float shared[M * N];
+  B* a = reinterpret_cast<B*>(shared);
+  B* b = a + M * P;
+  int mb = blockIdx.y * M, nb = blockIdx.x * N;
+  int warp = threadIdx.x / 32, wm = (warp / 4) * 32, wn = (warp % 4) * 32;
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+  for (auto& u : acc)
+    for (auto& v : u) wmma::fill_fragment(v, 0.f);
+  for (int k = 0; k < w.cols; k += K) {
+    for (int index = threadIdx.x; index < M * K / 2; index += 256) {
+      int r = index / (K / 2), c = 2 * (index % (K / 2));
+      float2 x = {};
+      if (mb + r < rows) {
+        const auto* pair = batch_row(input, mb + r, stride) + k + c;
+        x = make_float2(pair[0], pair[1]);
       }
-      b[r * pitch + c] = __float2bfloat16_rn(weight);
+      *reinterpret_cast<B2*>(a + r * P + c) = __float22bfloat162_rn(x);
+    }
+    for (int index = threadIdx.x; index < N * K / 2; index += 256) {
+      int r = index / (K / 2), c = 2 * (index % (K / 2));
+      B2 weight = __floats2bfloat162_rn(0, 0);
+      if (nb + r < w.rows) {
+        int at = (nb + r) * w.cols + k + c;
+        if constexpr (fp8) {
+          float2 x = static_cast<float2>(static_cast<const __nv_fp8x2_e4m3*>(w.data)[at / 2]);
+          float scale = float(static_cast<const B*>(w.scales)[nb + r]);
+          weight = __floats2bfloat162_rn(x.x * scale, x.y * scale);
+        } else
+          weight = static_cast<const B2*>(w.data)[at / 2];
+      }
+      *reinterpret_cast<B2*>(b + r * P + c) = weight;
     }
     __syncthreads();
-    for (int u = 0; u < bk; u += 16) {
-      wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> ar;
-      wmma::load_matrix_sync(ar, a + wm * pitch + u, pitch);
+    for (int u = 0; u < K; u += 16) {
+      wmma::fragment<wmma::matrix_a, 16, 16, 16, B, wmma::row_major> ar[2];
+      wmma::fragment<wmma::matrix_b, 16, 16, 16, B, wmma::col_major> br[2];
       for (int j = 0; j < 2; ++j) {
-        wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> br;
-        wmma::load_matrix_sync(br, b + (wn + j * 16) * pitch + u, pitch);
-        wmma::mma_sync(acc[j], ar, br, acc[j]);
+        wmma::load_matrix_sync(ar[j], a + (wm + j * 16) * P + u, P);
+        wmma::load_matrix_sync(br[j], b + (wn + j * 16) * P + u, P);
       }
+      for (int m = 0; m < 2; ++m)
+        for (int n = 0; n < 2; ++n) wmma::mma_sync(acc[m][n], ar[m], br[n], acc[m][n]);
     }
     __syncthreads();
   }
-  for (int j = 0; j < 2; ++j) wmma::store_matrix_sync(shared + wm * 64 + wn + j * 16, acc[j], 64, wmma::mem_row_major);
+  for (int m = 0; m < 2; ++m)
+    for (int n = 0; n < 2; ++n)
+      wmma::store_matrix_sync(shared + (wm + m * 16) * N + wn + n * 16, acc[m][n], N, wmma::mem_row_major);
   __syncthreads();
-  for (int i = threadIdx.x; i < 4096; i += blockDim.x)
-    if (m + i / 64 < rows && n + i % 64 < w.rows)
-      batch_row(output, m + i / 64, stride)[n + i % 64] = rounded ? bf(shared[i]) : shared[i];
+  for (int index = threadIdx.x; index < M * N; index += 256)
+    if (mb + index / N < rows && nb + index % N < w.rows)
+      batch_row(output, mb + index / N, stride)[nb + index % N] = rounded ? bf(shared[index]) : shared[index];
 }
 __global__ void choose(RoutedWork* work, const float* bias, size_t stride) {
   work = batch_row(work, blockIdx.x, stride);
@@ -342,16 +356,35 @@ __global__ void k3_tile(K3 w, int inputs, RoutedWork* work, size_t stride, const
 }
 // Explicit experimental contraction in the orthogonal K3 basis. The strict
 // scalar kernel retains the checkpoint's dense per-weight BF16 rounding.
-__global__ void rotate_input(K3 w, int inputs, RoutedWork* work, size_t stride, bool down) {
-  work = batch_row(work, blockIdx.z, stride);
-  int slot = blockIdx.y, ib = blockIdx.x * 128, id = work->ids[slot], lane = threadIdx.x;
-  const half* su = static_cast<const half*>(w.suh) + id * inputs;
-  auto x = work->input + (down ? slot * inputs : 0) + ib;
-  auto out = reinterpret_cast<half*>(work->rotated) + slot * inputs + ib;
-  float a[4];
-  for (int j = 0; j < 4; ++j) a[j] = x[lane * 4 + j] * float(su[ib + lane * 4 + j]);
-  H128Butterfly(a);
-  for (int j = 0; j < 4; ++j) out[lane * 4 + j] = __float2half_rn(a[j] * 0.08838834764831845f);
+__global__ void rotate_input(K3 w, int inputs, RoutedWork* work, size_t stride, const ExpertRoutes* routes,
+                             uint4* packed, bool down) {
+  int group = blockIdx.y, ib = blockIdx.x * 128;
+  if (group >= routes->groups) return;
+  __shared__ uint32_t tile[expert_group_width][65];
+  int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  int expert = routes->expert[group], used = routes->count[group];
+  const half* su = static_cast<const half*>(w.suh) + expert * inputs + ib;
+  for (int r = warp; r < expert_group_width; r += 8) {
+    float a[4]{};
+    if (r < used) {
+      int pair = routes->pairs[expert][routes->first[group] + r];
+      auto f = batch_row(work, pair / 8, stride);
+      const float* x = f->input + (down ? pair % 8 * inputs : 0) + ib;
+      for (int j = 0; j < 4; ++j) a[j] = x[lane * 4 + j] * float(su[lane * 4 + j]);
+      H128Butterfly(a);
+    }
+    for (int j = 0; j < 2; ++j) {
+      unsigned lo = __half_as_ushort(__float2half_rn(a[j * 2] * 0.08838834764831845f));
+      unsigned hi = __half_as_ushort(__float2half_rn(a[j * 2 + 1] * 0.08838834764831845f));
+      tile[r][lane * 2 + j] = lo | (hi << 16);
+    }
+  }
+  __syncthreads();
+  for (int j = 0; j < expert_group_width / 16; ++j) {
+    int r = j * 16 + lane / 4, c = warp * 8 + lane % 4;
+    packed[(((group * (inputs / 16) + ib / 16 + warp) * (expert_group_width / 16) + j) * 32) + lane] =
+        make_uint4(tile[r][c], tile[r + 8][c], tile[r][c + 4], tile[r + 8][c + 4]);
+  }
 }
 __device__ __forceinline__ void f16_mma(float (&out)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                         uint32_t b0, uint32_t b1) {
@@ -361,22 +394,35 @@ __device__ __forceinline__ void f16_mma(float (&out)[4], uint32_t a0, uint32_t a
       : "+f"(out[0]), "+f"(out[1]), "+f"(out[2]), "+f"(out[3])
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+// All eight states used by one MMA lane fit in the same two aligned words.
+__device__ __forceinline__ void decode_lane8(uint32_t payload, int lane, uint32_t (&b)[4]) {
+  const unsigned end = (lane + 1) * 24, last = (end - 1) / 32, shift = (-end) & 31;
+  uint32_t lo = __shfl_sync(0xffffffff, payload, last);
+  uint32_t hi = __shfl_sync(0xffffffff, payload, last == 0 ? 23 : last - 1);
+  uint32_t window = __funnelshift_r(lo, hi, shift), prefix = hi >> shift;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    unsigned a = __funnelshift_r(window, prefix, 21 - 6 * j) & 65535;
+    unsigned v = __funnelshift_r(window, prefix, 18 - 6 * j) & 65535;
+    auto h = decode_3inst_2<2>(a, v);
+    b[j] = uint32_t(__half_as_ushort(__low2half(h))) | (uint32_t(__half_as_ushort(__high2half(h))) << 16);
+  }
+}
 __global__ void rotated_expert(K3 w, int inputs, RoutedWork* work, size_t stride, const ExpertRoutes* routes,
-                               bool down) {
+                               uint4* packed, bool down) {
   const int group = blockIdx.y;
   if (group >= routes->groups) return;
   const int expert = routes->expert[group], used = routes->count[group], ob = blockIdx.x * 128;
   constexpr int m = expert_group_width;
-  __shared__ const uint32_t* act[m];
+
   __shared__ float* dst[m];
   __shared__ float peaks[m], tmp[m][128];
   int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
   if (tid < m) {
-    act[tid] = nullptr;
     if (tid < used) {
       int pair = routes->pairs[expert][routes->first[group] + tid];
       auto f = batch_row(work, pair / 8, stride);
-      act[tid] = reinterpret_cast<const uint32_t*>(f->rotated + pair % 8 * inputs);
+
       dst[tid] = (down ? f->down : f->gate_up) + pair % 8 * 2304;
       peaks[tid] = f->peaks[down ? pair % 8 : 0];
     }
@@ -388,16 +434,11 @@ __global__ void rotated_expert(K3 w, int inputs, RoutedWork* work, size_t stride
     size_t tile = (k / 16) * (2304 / 16) + (ob / 16) + warp;
     uint32_t bits = lane < 24 ? words[tile * 24 + lane] : 0;
     uint32_t b[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      auto h = DecodeAdjacentStates<3>(bits, lane * 8 + j * 2);
-      b[j] = uint32_t(__half_as_ushort(__low2half(h))) | (uint32_t(__half_as_ushort(__high2half(h))) << 16);
-    }
+    decode_lane8(bits, lane, b);
 #pragma unroll
     for (int j = 0; j < m / 16; ++j) {
-      int r = 16 * j + lane / 4, c = k / 2 + lane % 4;
-      uint32_t a0 = act[r] ? act[r][c] : 0, a2 = act[r] ? act[r][c + 4] : 0;
-      uint32_t a1 = act[r + 8] ? act[r + 8][c] : 0, a3 = act[r + 8] ? act[r + 8][c + 4] : 0;
+      uint4 av = packed[(((group * (inputs / 16) + k / 16) * (expert_group_width / 16) + j) * 32) + lane];
+      auto a0 = av.x, a1 = av.y, a2 = av.z, a3 = av.w;
       f16_mma(accum[j][0], a0, a1, a2, a3, b[0], b[1]);
       f16_mma(accum[j][1], a0, a1, a2, a3, b[2], b[3]);
     }
@@ -478,7 +519,8 @@ void initialize_operators() {
 void project(Matrix w, const float* x, float* y, bool round_output, int rows, size_t stride, cudaStream_t stream,
              bool tensor) {
   if (tensor && rows >= 16 && w.rows >= 64 && w.type != Matrix::F32) {
-    auto grid = dim3((w.rows + 63) / 64, (rows + 63) / 64);
+    if (w.cols % 32) throw std::runtime_error("unaligned Inkling Tensor Core projection width");
+    auto grid = dim3((w.rows + 127) / 128, (rows + 63) / 64);
     if (w.type == Matrix::FP8)
       dense_prefill<true><<<grid, 256, 0, stream>>>(w, x, y, round_output, rows, stride);
     else
@@ -493,7 +535,7 @@ void routed(const Routed& weights, const float* x, RoutedWork* work, float* y) {
   routed_batch(weights, x, work, y, 1, 0, nullptr);
 }
 void routed_batch(const Routed& weights, const float* x, RoutedWork* work, float* y, int tokens, size_t stride,
-                  ExpertRoutes* routes, cudaStream_t stream, bool tensor) {
+                  ExpertRoutes* routes, cudaStream_t stream, bool tensor, uint4* packed) {
   project(weights.router, x, work->scores, false, tokens, stride, stream, tensor);
   choose<<<tokens, 1, 0, stream>>>(work, weights.bias, stride);
   if (tokens > 1) {
@@ -512,8 +554,8 @@ void routed_batch(const Routed& weights, const float* x, RoutedWork* work, float
       k3_tile<1><<<dim3(18, 8), 256, shared_bytes, stream>>>(w, inputs, work, stride, nullptr, down);
     else if (tensor) {
       int groups = std::min(tokens * 8, 128 + tokens * 8 / expert_group_width);
-      rotate_input<<<dim3(inputs / 128, 8, tokens), 32, 0, stream>>>(w, inputs, work, stride, down);
-      rotated_expert<<<dim3(18, groups), 256, 0, stream>>>(w, inputs, work, stride, routes, down);
+      rotate_input<<<dim3(inputs / 128, groups), 256, 0, stream>>>(w, inputs, work, stride, routes, packed, down);
+      rotated_expert<<<dim3(18, groups), 256, 0, stream>>>(w, inputs, work, stride, routes, packed, down);
     } else {
       int groups = std::min(tokens * 8, 128 + tokens * 2);
       k3_tile<4><<<dim3(18, groups), 256, shared_bytes, stream>>>(w, inputs, work, stride, routes, down);

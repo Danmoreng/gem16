@@ -313,6 +313,7 @@ struct Session::Impl {
   Frame* frames;
   Work* w;
   float *scores, *attention_partials;
+  uint4* packed_activations;
   int* host_id = nullptr;
   Stream stream;
   Blas blas;
@@ -370,8 +371,9 @@ struct Session::Impl {
     frames = reinterpret_cast<Frame*>(w + 1);
     scores = reinterpret_cast<float*>(frames + plan.chunk_rows);
     attention_partials = scores + plan.prefill_score_bytes() / sizeof(float);
-    if (padding + p.prefill_partial_bytes() + sizeof(Work) + prefill_frame_bytes(plan.chunk_rows) +
-            p.prefill_score_bytes() >
+    packed_activations = reinterpret_cast<uint4*>(attention_partials + p.prefill_partial_bytes() / sizeof(float));
+    if (padding + p.packed_activation_bytes() + p.prefill_partial_bytes() + sizeof(Work) +
+            prefill_frame_bytes(plan.chunk_rows) + p.prefill_score_bytes() >
         p.work_bytes)
       throw std::runtime_error("attention workspace too small");
     initialize_operators();
@@ -605,7 +607,7 @@ struct Session::Impl {
       }
       if (visit.layer % 6 == 0) ++depth;
       routed_batch(layer.moe, frames->input[3], &frames->moe, frames->sub, rows, sizeof(Frame), &w->routes, stream,
-                   tensor);
+                   tensor, packed_activations);
       if (!tensor || rows == 1) {
         for (int r = 0; r < rows; ++r)
           finish_visit(index, layer, frames + r, position + r, trace && output && r == rows - 1);

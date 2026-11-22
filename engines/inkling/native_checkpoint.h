@@ -35,6 +35,7 @@ struct Visit {
 };
 enum class PrefillBackend { strict, tensor_k3 };
 constexpr int prefill_rows = 1024;
+constexpr int expert_group_width = 32;
 constexpr int strict_prefill_rows = 64;
 size_t prefill_frame_bytes(int capacity);
 struct Plan {
@@ -54,6 +55,11 @@ struct Plan {
   }
   size_t prefill_partial_bytes() const {
     return backend == PrefillBackend::strict ? attention_partial_bytes() : std::max(size_t(32)<<20, attention_partial_bytes());
+  }
+  size_t packed_activation_bytes() const {
+    if (backend == PrefillBackend::strict || chunk_rows == 1) return 0;
+    int groups = std::min(chunk_rows * 8, 128 + chunk_rows * 8 / expert_group_width);
+    return size_t(groups) * expert_group_width * 2304 * sizeof(uint16_t);
   }
   size_t work_bytes;
   static constexpr size_t desktop_reserve = 768 << 20;
