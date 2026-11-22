@@ -19,7 +19,7 @@ struct Tensor {
 };
 struct Shard {
   std::unique_ptr<std::byte[]> data;
-  size_t size, destination;
+  size_t size, destination, payload_offset = 0;
 };
 struct Checkpoint {
   explicit Checkpoint(const std::filesystem::path& directory);
@@ -33,12 +33,13 @@ struct Visit {
 };
 struct Plan {
   explicit Plan(int capacity);
+  int capacity;
   std::array<Visit,48> visits;
   size_t cache_bytes = 0;
   // Three historical inputs for each of K, V and both post-sublayer convolutions.
   static constexpr size_t conv_bytes = 48 * 3 * (2*1024 + 2*2304) * sizeof(uint16_t);
-  static constexpr size_t bank_bytes = 128 * 2304 * sizeof(float);
-  static constexpr size_t work_bytes = 16 << 20;
+  static constexpr size_t bank_bytes = 8 * 2304 * sizeof(float);
+  size_t work_bytes;
   static constexpr size_t desktop_reserve = 768 << 20;
   size_t state_bytes() const { return cache_bytes + conv_bytes + bank_bytes + work_bytes; }
 };
@@ -52,6 +53,7 @@ class DeviceBuffer {
 };
 struct Resident {
   Resident(Checkpoint& model, const Plan& plan);
+  const Plan plan;
   DeviceBuffer weights, state;
   size_t free_before, free_after_weights, free_after_state;
 };

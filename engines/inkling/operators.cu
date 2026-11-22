@@ -8,8 +8,8 @@
 #include <cstdio>
 #include <stdexcept>
 
-#include "operators.h"
 #include "gem16/status.h"
+#include "operators.h"
 // clang-format off
 #include "exllamav3_quant/util.cuh"
 #include "exllamav3_quant/quant/codebook.cuh"
@@ -31,15 +31,22 @@ __global__ void project_kernel(Matrix w, const float* x, float* y, bool round_ou
   int lane = threadIdx.x % lanes;
   float scale = w.scales ? float(static_cast<const __nv_bfloat16*>(w.scales)[row]) : 1;
   float sum = 0;
-  for (int i = lane; i < w.cols; i += lanes) {
-    float v;
-    if (w.type == Matrix::FP8)
-      v = bf(float(static_cast<const __nv_fp8_e4m3*>(w.data)[start + i]) * scale);
-    else if (w.type == Matrix::BF16)
-      v = float(static_cast<const __nv_bfloat16*>(w.data)[start + i]);
-    else
-      v = static_cast<const float*>(w.data)[start + i];
-    sum = fmaf(x[i], v, sum);
+  // The FP32 controller reads eight adjacent features per lane.
+  // Its input and stored weights are exactly representable as BF16.
+  if (!round_output && w.type == Matrix::BF16 && w.cols == 64 && lanes == 8) {
+    for (int i = lane * 8; i < lane * 8 + 8; ++i)
+      sum = fmaf(x[i], float(static_cast<const __nv_bfloat16*>(w.data)[start + i]), sum);
+  } else {
+    for (int i = lane; i < w.cols; i += lanes) {
+      float v;
+      if (w.type == Matrix::FP8)
+        v = bf(float(static_cast<const __nv_fp8_e4m3*>(w.data)[start + i]) * scale);
+      else if (w.type == Matrix::BF16)
+        v = float(static_cast<const __nv_bfloat16*>(w.data)[start + i]);
+      else
+        v = static_cast<const float*>(w.data)[start + i];
+      sum = fmaf(x[i], v, sum);
+    }
   }
   for (int n = lanes / 2; n; n /= 2) sum += __shfl_down_sync(__activemask(), sum, n, lanes);
   if (!lane) y[row] = round_output ? bf(sum) : sum;
@@ -67,12 +74,11 @@ __global__ void choose(RoutedWork* work, const float* bias) {
       float s = work->scores[j] + bias[j];
       if (ties ? s == cutoff : s > cutoff) work->ids[slot++] = j;
     }
-  float total = 0;
-  for (int i = 0; i < 8; ++i) {
-    work->weights[i] = work->scores[work->ids[i]];
-    total += work->weights[i];
-  }
-  for (int i = 0; i < 8; ++i) work->weights[i] = (work->weights[i] / (total + 1.e-20f)) * 8;
+  float sums[8];
+  for (int i = 0; i < 8; ++i) sums[i] = work->weights[i] = work->scores[work->ids[i]];
+  for (int n = 4; n; n /= 2)
+    for (int i = 0; i < n; ++i) sums[i] += sums[i + n];
+  for (int i = 0; i < 8; ++i) work->weights[i] = (work->weights[i] / (sums[0] + 1.e-20f)) * 8;
 }
 __device__ float e2m1(float value) {
   float a = fabsf(value);
@@ -188,9 +194,9 @@ __global__ void activate(RoutedWork* w) {
 }
 __global__ void combine(RoutedWork* w, float* y) {
   int i = blockIdx.x * 128 + threadIdx.x;
-  float s = 0;
-  for (int j = 0; j < 8; ++j) s += w->down[j * 2304 + i];
-  y[i] = bf(s);
+  float sum = 0;
+  for (int j = 0; j < 4; ++j) sum += w->down[j * 2304 + i] + w->down[(j + 4) * 2304 + i];
+  y[i] = bf(sum);
 }
 constexpr size_t shared_bytes = 128 * 129 * sizeof(float);
 }  // namespace

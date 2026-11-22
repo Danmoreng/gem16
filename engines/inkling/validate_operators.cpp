@@ -61,10 +61,11 @@ int main(int argc, char** argv) try {
     int selected[8];
     check_cuda(cudaMemcpy(selected, work->ids, sizeof(selected), cudaMemcpyDeviceToHost));
     auto ids = read(p.string() + "ids.f32", 8);
+    if (!std::is_permutation(std::begin(selected), std::end(selected), ids.begin(), ids.end()))
+      throw std::runtime_error("router selected different experts");
     std::vector<int> permutation;
     for (int expert : selected) {
       auto it = std::find(ids.begin(), ids.end(), expert);
-      if (it == ids.end()) throw std::runtime_error("router ID mismatch");
       permutation.push_back(it - ids.begin());
     }
     compare(p, "weights", work->weights, 1, 1.e-6, permutation);

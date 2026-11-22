@@ -12,6 +12,18 @@ def check(binary, model):
         if (proc.returncode == 0) != success or expected not in proc.stdout + proc.stderr:
             raise AssertionError((proc.returncode, proc.stdout, proc.stderr))
 
+    for capacity, steps, ids, input_text, error in (
+        (4, 1, ["-"], "", "empty Inkling prompt"),
+        (4, 1, ["-"], "1x", "malformed prompt token ID"),
+        (4, 1, ["-1"], None, "invalid Inkling token ID"),
+        (4, 1, ["200058"], None, "invalid Inkling token ID"),
+        (2, 2, ["1", "2"], None, "generation exceeds capacity"),
+    ):
+        proc = subprocess.run([binary, "generate", model, str(capacity), str(steps), *ids],
+                              input=input_text, capture_output=True, text=True)
+        if proc.returncode == 0 or error not in proc.stderr:
+            raise AssertionError((proc.returncode, proc.stderr))
+
     run(model, 0, "capacity outside")
     run(model, 1048577, "capacity outside")
     run(model, 65_536, "visits=48 int8_kv_bytes=1193803776", success=True)

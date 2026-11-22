@@ -93,7 +93,7 @@ void index_shard(Checkpoint& model, Shard shard, const std::string& prefix) {
   size_t end=0;
   for (auto [lo,hi] : ranges) { require(lo==end,"overlap or hole"); end=hi; }
   require(end==payload, "incomplete tensor storage");
-  // Save the source offset implicitly via (authenticated file size - payload length).
+  shard.payload_offset = base;
   model.weight_bytes = shard.destination + payload;
   model.shards.push_back(std::move(shard));
 }
@@ -115,8 +115,9 @@ Checkpoint::Checkpoint(const std::filesystem::path& path) {
   }
   require(shards.size()==25 && tensors.size()==1016,"invalid v1 inventory");
 }
-Plan::Plan(int capacity) {
+Plan::Plan(int capacity) : capacity(capacity) {
   require(capacity > 0 && capacity <= 1048576, "capacity outside 1..1048576");
+  work_bytes = std::max(size_t(16)<<20, (size_t(8)<<20) + size_t(capacity)*24*sizeof(float));
   for (int i=0;i<48;++i) {
     int layer = i<6 ? i : i<42 ? 6+(i-6)%12 : i-24;
     int slots = layer%6==5 ? capacity : std::min(capacity,1024);
@@ -128,22 +129,30 @@ Plan::Plan(int capacity) {
 void check_cuda(cudaError_t status) {
   if (status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
-void DeviceBuffer::allocate(size_t n) { check_cuda(cudaMalloc(reinterpret_cast<void**>(&data),n)); }
-Resident::Resident(Checkpoint& model, const Plan& plan) {
+void DeviceBuffer::allocate(size_t n) {
+  require(data==nullptr && n>0,"invalid repeated or empty device allocation");
+  check_cuda(cudaMalloc(reinterpret_cast<void**>(&data),n));
+}
+Resident::Resident(Checkpoint& model, const Plan& plan) : plan(plan) {
+  require(!model.shards.empty(),"checkpoint snapshots already uploaded");
+  int device;
+  cudaDeviceProp properties{};
+  check_cuda(cudaGetDevice(&device));
+  check_cuda(cudaGetDeviceProperties(&properties,device));
+  require(properties.major==12 && properties.minor==0,"Inkling v1 requires the SM120 CUDA backend");
   size_t total;
   check_cuda(cudaMemGetInfo(&free_before,&total));
   require(model.weight_bytes + plan.state_bytes() + plan.desktop_reserve <= free_before,
           "weights, session and desktop reserve exceed available VRAM");
   weights.allocate(model.weight_bytes);
   for (auto& s : model.shards) {
-    uint64_t n;
-    std::memcpy(&n,s.data.get(),8);
-    check_cuda(cudaMemcpy(weights.data+s.destination,s.data.get()+8+n,s.size-8-n,cudaMemcpyHostToDevice));
-    s.data.reset();
+    check_cuda(cudaMemcpy(weights.data+s.destination,s.data.get()+s.payload_offset,
+                          s.size-s.payload_offset,cudaMemcpyHostToDevice));
   }
   check_cuda(cudaMemGetInfo(&free_after_weights,&total));
   state.allocate(plan.state_bytes());
   check_cuda(cudaMemGetInfo(&free_after_state,&total));
   require(free_after_state >= plan.desktop_reserve, "desktop reserve exhausted");
+  model.shards.clear();
 }
 }
