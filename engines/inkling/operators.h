@@ -34,6 +34,7 @@ struct alignas(16) RoutedWork {
   float input[8 * 2304], gate_up[8 * 2304], activated[8 * 1152], down[8 * 2304];
 };
 struct ExpertRoutes {
+  int lengths[128];
   int pairs[128][prefill_rows];  // Each token selects an expert at most once.
   int first[128 + prefill_rows * 8 / expert_group_width], count[128 + prefill_rows * 8 / expert_group_width];
   int expert[128 + prefill_rows * 8 / expert_group_width], groups;

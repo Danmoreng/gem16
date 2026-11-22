@@ -74,7 +74,8 @@ int main(int argc, char** argv) try {
   using namespace inkling;
   if (argc < 5)
     throw std::runtime_error(
-        "usage: inkling-bench time MODEL CAPACITY OUTPUT REPEATS [--tensor-prefill] [--profile] [--progress] [--fill-final]\n"
+        "usage: inkling-bench time MODEL CAPACITY OUTPUT REPEATS [--tensor-prefill] [--profile] [--progress] "
+        "[--fill-final]\n"
         "       inkling-bench replay|replay-all MODEL CAPACITY LOGITS [CHUNK] [--tensor-prefill]; prompt IDs on stdin");
   const std::string_view mode = argv[1];
   bool all = mode == "replay-all", diagnostic = all || mode == "replay";
@@ -114,8 +115,17 @@ int main(int argc, char** argv) try {
     session.reset();
     if (profile) check_cuda(cudaProfilerStart());
     auto start = Clock::now();
-    auto report = [](const void*, int position) { std::cerr << "prefill_completed=" << position << '\n'; };
-    session.prefill_interruptible(ids, nullptr, nullptr, progress ? +report : nullptr);
+    struct Progress {
+      Clock::time_point start;
+      size_t total;
+    } state{start, ids.size()};
+    auto report = [](const void* data, int position) {
+      const auto& state = *static_cast<const Progress*>(data);
+      double elapsed = seconds(state.start, Clock::now());
+      std::cerr << "prefill_completed=" << position << " prompt_tokens=" << state.total << " elapsed_s=" << elapsed
+                << " prompt_tokens_per_s=" << position / elapsed << '\n';
+    };
+    session.prefill_interruptible(ids, nullptr, &state, progress ? +report : nullptr);
     check_cuda(cudaDeviceSynchronize());
     auto prompt_end = Clock::now();
     generated[0] = session.next_id();

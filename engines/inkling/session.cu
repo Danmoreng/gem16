@@ -484,17 +484,23 @@ struct Session::Impl {
     head_norm<<<dim3(8, 1, rows), 128, 0, stream>>>(f->v, nullptr, 128, 0, 1);
     auto history = reinterpret_cast<KvRow*>(cache + visit.cache_offset);
     write_kv<<<dim3(16, 2, rows), 64, 0, stream>>>(w->new_kv, f->k, f->v, nullptr, 0, sizeof(Frame) / 4);
-    int max_count = std::min(visit.slots, position + rows), pitch = max_count * 24,
-        tiles = (max_count + 15 + prefill_value_span - 1) / prefill_value_span;
-    // Bound QK and PV intermediates even when a global visit spans the whole context.
-    int band = std::min(plan.prefill_score_bytes() / (pitch * sizeof(float)),
-                        plan.prefill_partial_bytes() / (tiles * 3072 * sizeof(float)));
+    int max_count = std::min(visit.slots, position + rows);
+    int tiles = (max_count + 15 + prefill_value_span - 1) / prefill_value_span;
+    // At long global visits, reserve enough queries per band to fill tensor tiles.
+    // Process fewer query heads per launch while retaining all 24 in the result.
+    int head_rows = std::min(plan.prefill_score_bytes() / (max_count * sizeof(float)),
+                             plan.prefill_partial_bytes() / (tiles * 128 * sizeof(float)));
+    int heads = 24;
+    while (heads > 3 && head_rows / heads < 32) heads /= 2;
+    int pitch = max_count * heads, band = head_rows / heads;
+    if (heads < 24 && band >= 16) band -= band % 16;
     for (int first = 0; first < rows;) {
       int take = std::min(rows - first, band);
       int count = std::min(position + first + 1, visit.slots);
       if (count < 1024) take = std::min(take, 1024 - count);
-      launch_prompt_band(history, w->new_kv, visit.slots, position, first, take, pitch, tiles, f, l.rel_table, scores,
-                         attention_partials, stream);
+      for (int h = 0; h < 24; h += heads)
+        launch_prompt_band(history, w->new_kv, visit.slots, position, first, take, pitch, tiles, f, l.rel_table, scores,
+                           attention_partials, stream, heads, h);
       first += take;
     }
     // Commit only after every row has read the previous generation of the local ring.

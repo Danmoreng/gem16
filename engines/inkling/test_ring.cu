@@ -98,12 +98,14 @@ void check_prefill_bands() {
     setup<<<128, 128>>>(frames[r].q, frames[r].relative, profile, frames[r].sinks, frames[r].gate);
   std::vector<float> result(3072);
   for (int slots : {1024, global}) {
-    int pitch = slots * 24, tiles = (slots + 15 + prefill_value_span - 1) / prefill_value_span;
+    int tiles = (slots + 15 + prefill_value_span - 1) / prefill_value_span;
     for (int first = 0; first < rows;) {
       int take = std::min(band, rows - first), count = std::min(slots, base + first + 1);
       if (count < 1024) take = std::min(take, 1024 - count);
-      launch_prompt_band(cache, fresh, slots, base, first, take, pitch, tiles, frames, profile, scores, partials,
-                         nullptr);
+      int heads = slots == 1024 ? 3 : 12;
+      for (int h = 0; h < 24; h += heads)
+        launch_prompt_band(cache, fresh, slots, base, first, take, slots * heads, tiles, frames, profile, scores,
+                           partials, nullptr, heads, h);
       first += take;
     }
     for (int r = 0; r < rows; ++r) {

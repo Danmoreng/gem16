@@ -172,9 +172,9 @@ __global__ void quantize(const float* x, int width, const float* peaks, bool nv,
   x = batch_row(x, blockIdx.z, stride);
   peaks = batch_row(peaks, blockIdx.z, stride);
   out = batch_row(out, blockIdx.z, stride);
-  int lane = threadIdx.x, group = nv ? 16 : 32;
-  // A full warp participates even for a 16-value NVFP4 group.
-  int at = blockIdx.y * width + blockIdx.x * group + lane % group;
+  int group = nv ? 16 : 32, feature = blockIdx.x * blockDim.x + threadIdx.x;
+  if (feature >= width) return;  // Width is a whole number of warps.
+  int at = blockIdx.y * width + feature;
   float v = x[at], m = fabsf(v);
   for (int i = group / 2; i; i /= 2) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, i));
   float inner;
@@ -194,7 +194,7 @@ __global__ void quantize(const float* x, int width, const float* peaks, bool nv,
     float scale = exp2f(fmaxf(-127.f, ceilf(log2f(m / 448.f))));
     inner = float(__nv_fp8_e4m3(fminf(448.f, fmaxf(-448.f, v / scale)))) * scale;
   }
-  if (lane < group) out[at] = bf(inner);
+  out[at] = bf(inner);
 }
 // Reconstruct one 128 by 128 tile in shared memory, round at the same
 // BF16 weight boundary as compact.py, then consume it in this same CTA.
@@ -267,17 +267,34 @@ __device__ __forceinline__ void restore_tile(float* tile, const std::byte* codes
   }
   __syncthreads();
 }
-// One thread per expert builds a stable list of (row, top-8 slot) pairs.
+// One block per expert compacts matching (row, top-8 slot) pairs in input order.
 // Group offsets are independent of scheduling and stay entirely on the device.
-template <int width>
-__global__ void group_routes(const RoutedWork* work, size_t stride, int rows, ExpertRoutes* routes) {
-  __shared__ int counts[128];
-  int expert = threadIdx.x, count = 0;
-  for (int row = 0; row < rows; ++row) {
-    auto ids = batch_row(work, row, stride)->ids;
-    for (int slot = 0; slot < 8; ++slot)
-      if (ids[slot] == expert) routes->pairs[expert][count++] = row * 8 + slot;
+__global__ void collect_routes(const RoutedWork* work, size_t stride, int rows, ExpertRoutes* routes) {
+  int expert = blockIdx.x, tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+  __shared__ int hits[4], count;
+  if (!tid) count = 0;
+  __syncthreads();
+  for (int base = 0; base < rows; base += 128) {
+    int r = base + tid, slot = -1;
+    if (r < rows)
+      for (int k = 0; k < 8; ++k)
+        if (batch_row(work, r, stride)->ids[k] == expert) slot = k;
+    unsigned mask = __ballot_sync(0xffffffff, slot >= 0);
+    if (!lane) hits[warp] = __popc(mask);
+    __syncthreads();
+    int dst = count + __popc(mask & ((1u << lane) - 1u));
+    for (int w = 0; w < warp; ++w) dst += hits[w];
+    if (slot >= 0) routes->pairs[expert][dst] = r * 8 + slot;
+    __syncthreads();
+    if (!tid) count += hits[0] + hits[1] + hits[2] + hits[3];
+    __syncthreads();
   }
+  if (!tid) routes->lengths[expert] = count;
+}
+template <int width>
+__global__ void group_routes(ExpertRoutes* routes) {
+  __shared__ int counts[128];
+  int expert = threadIdx.x, count = routes->lengths[expert];
   counts[expert] = (count + width - 1) / width;
   __syncthreads();
   int offset = 0;
@@ -541,17 +558,18 @@ void routed_batch(const Routed& weights, const float* x, RoutedWork* work, float
   project(weights.router, x, work->scores, false, tokens, stride, stream);
   choose<<<tokens, 1, 0, stream>>>(work, weights.bias, stride);
   if (tokens > 1) {
+    collect_routes<<<128, 128, 0, stream>>>(work, stride, tokens, routes);
     if (tensor)
-      group_routes<expert_group_width><<<1, 128, 0, stream>>>(work, stride, tokens, routes);
+      group_routes<expert_group_width><<<1, 128, 0, stream>>>(routes);
     else
-      group_routes<4><<<1, 128, 0, stream>>>(work, stride, tokens, routes);
+      group_routes<4><<<1, 128, 0, stream>>>(routes);
   }
   auto apply = [&](K3 w, int inputs, const float* value, bool down) {
     int rows = down ? 8 : 1;
     bool nv = w.maxima != nullptr;
     row_peak<<<dim3(rows, 1, tokens), 128, 0, stream>>>(value, inputs, work->peaks, stride);
-    quantize<<<dim3(inputs / (nv ? 16 : 32), rows, tokens), 32, 0, stream>>>(value, inputs, work->peaks, nv,
-                                                                             work->input, stride);
+    quantize<<<dim3((inputs + 255) / 256, rows, tokens), 256, 0, stream>>>(value, inputs, work->peaks, nv, work->input,
+                                                                           stride);
     if (tokens == 1)
       k3_tile<1><<<dim3(18, 8), 256, shared_bytes, stream>>>(w, inputs, work, stride, nullptr, down);
     else if (tensor) {
