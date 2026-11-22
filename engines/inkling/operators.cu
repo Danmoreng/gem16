@@ -318,8 +318,8 @@ __global__ void k3_tile(K3 w, int inputs, RoutedWork* work, size_t stride, const
   if constexpr (Rows == 1) {
     expert = work->ids[group];
     count = 1;
-    values[0] = work->input + (down ? group * inputs : 0);
-    outputs[0] = (down ? work->down : work->gate_up) + group * 2304;
+    values[0] = work->features + (down ? group * inputs : 0);
+    outputs[0] = work->projected + group * 2304;
     peak[0] = work->peaks[down ? group : 0];
   } else {
     if (group >= routes->groups) return;
@@ -328,8 +328,8 @@ __global__ void k3_tile(K3 w, int inputs, RoutedWork* work, size_t stride, const
     for (int j = 0; j < count; ++j) {
       int pair = routes->pairs[expert][routes->first[group] + j];
       auto item = batch_row(work, pair / 8, stride);
-      values[j] = item->input + (down ? (pair % 8) * inputs : 0);
-      outputs[j] = (down ? item->down : item->gate_up) + (pair % 8) * 2304;
+      values[j] = item->features + (down ? (pair % 8) * inputs : 0);
+      outputs[j] = item->projected + (pair % 8) * 2304;
       peak[j] = item->peaks[down ? pair % 8 : 0];
     }
   }
@@ -387,7 +387,7 @@ __global__ void rotate_input(K3 w, int inputs, RoutedWork* work, size_t stride, 
     if (r < used) {
       int pair = routes->pairs[expert][routes->first[group] + r];
       auto f = batch_row(work, pair / 8, stride);
-      const float* x = f->input + (down ? pair % 8 * inputs : 0) + ib;
+      const float* x = f->features + (down ? pair % 8 * inputs : 0) + ib;
       for (int j = 0; j < 4; ++j) a[j] = x[lane * 4 + j] * float(su[lane * 4 + j]);
       H128Butterfly(a);
     }
@@ -441,7 +441,7 @@ __global__ void rotated_expert(K3 w, int inputs, RoutedWork* work, size_t stride
       int pair = routes->pairs[expert][routes->first[group] + tid];
       auto f = batch_row(work, pair / 8, stride);
 
-      dst[tid] = (down ? f->down : f->gate_up) + pair % 8 * 2304;
+      dst[tid] = f->projected + pair % 8 * 2304;
       peaks[tid] = f->peaks[down ? pair % 8 : 0];
     }
   }
@@ -484,15 +484,15 @@ __global__ void rotated_expert(K3 w, int inputs, RoutedWork* work, size_t stride
 __global__ void activate(RoutedWork* w, size_t stride) {
   w = batch_row(w, blockIdx.z, stride);
   int i = blockIdx.x * 128 + threadIdx.x, s = blockIdx.y;
-  auto p = w->gate_up + s * 2304;
-  w->activated[s * 1152 + i] = bf(4 * tanhf(p[i] / 4) * sigmoid(p[i]) * (25 * tanhf(p[i + 1152] / 25)) * w->weights[s]);
+  auto p = w->projected + s * 2304;
+  w->features[s * 1152 + i] = bf(4 * tanhf(p[i] / 4) * sigmoid(p[i]) * (25 * tanhf(p[i + 1152] / 25)) * w->weights[s]);
 }
 __global__ void combine(RoutedWork* w, float* y, size_t stride) {
   w = batch_row(w, blockIdx.z, stride);
   y = batch_row(y, blockIdx.z, stride);
   int i = blockIdx.x * 128 + threadIdx.x;
   float sum = 0;
-  for (int j = 0; j < 4; ++j) sum += w->down[j * 2304 + i] + w->down[(j + 4) * 2304 + i];
+  for (int j = 0; j < 4; ++j) sum += w->projected[j * 2304 + i] + w->projected[(j + 4) * 2304 + i];
   y[i] = bf(sum);
 }
 constexpr size_t shared_bytes = 128 * 129 * sizeof(float);
@@ -550,11 +550,11 @@ void project(Matrix w, const float* x, float* y, bool round_output, int rows, si
   int lanes = w.rows >= 1024 ? (w.cols == 64 ? 8 : 16) : 32;
   project_kernel<<<dim3((w.rows * lanes + 255) / 256, rows), 256, 0, stream>>>(w, x, y, round_output, lanes, stride);
 }
-void routed(const Routed& weights, const float* x, RoutedWork* work, float* y) {
-  routed_batch(weights, x, work, y, 1, 0, nullptr);
+void routed(const Routed& weights, const float* x, RoutedWork* work, float* y, RoutedCapture capture) {
+  routed_batch(weights, x, work, y, 1, 0, nullptr, nullptr, false, nullptr, &capture);
 }
 void routed_batch(const Routed& weights, const float* x, RoutedWork* work, float* y, int tokens, size_t stride,
-                  ExpertRoutes* routes, cudaStream_t stream, bool tensor, uint4* packed) {
+                  ExpertRoutes* routes, cudaStream_t stream, bool tensor, uint4* packed, const RoutedCapture* capture) {
   // The top-eight decision is discontinuous. Keep the reference FP32
   // reduction order on the stored router weights for every prefill backend.
   project(weights.router, x, work->scores, false, tokens, stride, stream);
@@ -570,8 +570,8 @@ void routed_batch(const Routed& weights, const float* x, RoutedWork* work, float
     int rows = down ? 8 : 1;
     bool nv = w.maxima != nullptr;
     row_peak<<<dim3(rows, 1, tokens), 128, 0, stream>>>(value, inputs, work->peaks, stride);
-    quantize<<<dim3((inputs + 255) / 256, rows, tokens), 256, 0, stream>>>(value, inputs, work->peaks, nv, work->input,
-                                                                           stride);
+    quantize<<<dim3((inputs + 255) / 256, rows, tokens), 256, 0, stream>>>(value, inputs, work->peaks, nv,
+                                                                           work->features, stride);
     if (tokens == 1)
       k3_tile<1><<<dim3(18, 8), 256, shared_bytes, stream>>>(w, inputs, work, stride, nullptr, down);
     else if (tensor) {
@@ -584,8 +584,14 @@ void routed_batch(const Routed& weights, const float* x, RoutedWork* work, float
     }
   };
   apply(weights.gate, 2304, x, false);
+  if (capture)
+    check_cuda(
+        cudaMemcpyAsync(capture->gate, work->projected, sizeof(work->projected), cudaMemcpyDeviceToDevice, stream));
   activate<<<dim3(9, 8, tokens), 128, 0, stream>>>(work, stride);
-  apply(weights.down, 1152, work->activated, true);
+  if (capture)
+    check_cuda(
+        cudaMemcpyAsync(capture->activated, work->features, sizeof(work->features), cudaMemcpyDeviceToDevice, stream));
+  apply(weights.down, 1152, work->features, true);
   combine<<<dim3(18, 1, tokens), 128, 0, stream>>>(work, y, stride);
   check_cuda(cudaGetLastError());
 }

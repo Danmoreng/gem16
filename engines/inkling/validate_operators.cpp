@@ -50,6 +50,10 @@ int main(int argc, char** argv) try {
   auto work = reinterpret_cast<RoutedWork*>(gpu.state.data);
   auto x = reinterpret_cast<float*>(work + 1);
   auto out = x + 2304;
+  DeviceBuffer capture_buffer;
+  capture_buffer.allocate((8 * 2304 + 8 * 1152) * sizeof(float));
+  auto gate = reinterpret_cast<float*>(capture_buffer.data);
+  RoutedCapture capture{gate, gate + 8 * 2304};
   for (int layer : {6, 20}) {
     std::cout << "layer=" << layer << '\n';
     auto p = std::filesystem::path(argv[2]) / ("layer-" + std::to_string(layer) + "-");
@@ -57,7 +61,7 @@ int main(int argc, char** argv) try {
     check_cuda(cudaMemcpy(x, input.data(), 2304 * 4, cudaMemcpyHostToDevice));
     project(bind.matrix("model.llm.layers." + std::to_string(layer) + ".attn.wq_du.weight"), x, out);
     compare(p, "q", out, 3072, 0);
-    routed(Routed(bind, layer), x, work, out);
+    routed(Routed(bind, layer), x, work, out, capture);
     int selected[8];
     check_cuda(cudaMemcpy(selected, work->ids, sizeof(selected), cudaMemcpyDeviceToHost));
     auto ids = read(p.string() + "ids.f32", 8);
@@ -69,9 +73,9 @@ int main(int argc, char** argv) try {
       permutation.push_back(it - ids.begin());
     }
     compare(p, "weights", work->weights, 1, 1.e-6, permutation);
-    compare(p, "gate", work->gate_up, 2304, 0, permutation);
-    compare(p, "activated", work->activated, 1152, 0, permutation);
-    compare(p, "down", work->down, 2304, 0, permutation);
+    compare(p, "gate", capture.gate, 2304, 0, permutation);
+    compare(p, "activated", capture.activated, 1152, 0, permutation);
+    compare(p, "down", work->projected, 2304, 0, permutation);
     compare(p, "out", out, 2304, 0);
   }
   return 0;

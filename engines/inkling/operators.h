@@ -31,7 +31,9 @@ struct Routed {
 struct alignas(16) RoutedWork {
   int ids[8];
   float scores[128], weights[8], peaks[8];
-  float input[8 * 2304], gate_up[8 * 2304], activated[8 * 1152], down[8 * 2304];
+  // Each projection consumes the previous phase before reusing its output.
+  // features holds one 2304-wide input or eight 1152-wide activated experts.
+  float features[8 * 1152], projected[8 * 2304];
 };
 struct ExpertRoutes {
   int lengths[128];
@@ -42,7 +44,12 @@ struct ExpertRoutes {
 void initialize_operators();
 void project(Matrix matrix, const float* x, float* y, bool round_output = true, int rows = 1, size_t stride = 0,
              cudaStream_t stream = 0, bool tensor = false);
-void routed(const Routed&, const float* x, RoutedWork*, float* y);
+struct RoutedCapture {
+  float* gate;
+  float* activated;
+};
+void routed(const Routed&, const float* x, RoutedWork*, float* y, RoutedCapture);
 void routed_batch(const Routed&, const float* x, RoutedWork*, float* y, int rows, size_t stride, ExpertRoutes*,
-                  cudaStream_t stream = 0, bool tensor = false, uint4* packed = nullptr);
+                  cudaStream_t stream = 0, bool tensor = false, uint4* packed = nullptr,
+                  const RoutedCapture* capture = nullptr);
 }  // namespace inkling
