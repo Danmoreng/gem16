@@ -31,10 +31,10 @@ struct Routed {
 struct RoutedWork {
   int ids[8];
   float scores[128], weights[8], peaks[8];
-  float input[8*2304], gate_up[8*2304], activated[8*1152], down[8*2304];
-  float partial[8*18*2304];
+  float input[8 * 2304], gate_up[8 * 2304], activated[8 * 1152], down[8 * 2304];
+  float partial[8 * 2304];
 };
 void initialize_operators();
-void project(Matrix matrix, const float* x, float* y, bool round_output=true);
+void project(Matrix matrix, const float* x, float* y, bool round_output = true);
 void routed(const Routed&, const float* x, RoutedWork*, float* y);
-}
+}  // namespace inkling

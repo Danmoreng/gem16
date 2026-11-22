@@ -2,28 +2,10 @@
 // contiguous values, so the local H4 resolves bits [1:0] and the shuffle
 // stages resolve bits [6:2]. The transform is self-inverse after applying the
 // 1/sqrt(128) normalization on both sides.
-__device__ __forceinline__ void H128Warp(float (&values)[4]) {
-  const float sum01 = values[0] + values[1];
-  const float difference01 = values[0] - values[1];
-  const float sum23 = values[2] + values[3];
-  const float difference23 = values[2] - values[3];
-  values[0] = sum01 + sum23;
-  values[1] = difference01 + difference23;
-  values[2] = sum01 - sum23;
-  values[3] = difference01 - difference23;
+#include "cuda/trellis35/detail/h128_butterfly.cuh"
 
-  const unsigned lane = threadIdx.x & 31U;
-#pragma unroll
-  for (unsigned mask = 1U; mask < 32U; mask <<= 1U) {
-#pragma unroll
-    for (unsigned element = 0U; element < 4U; ++element) {
-      const float partner =
-          __shfl_xor_sync(0xffffffffU, values[element], mask);
-      values[element] =
-          (lane & mask) == 0U ? values[element] + partner
-                              : partner - values[element];
-    }
-  }
+__device__ __forceinline__ void H128Warp(float (&values)[4]) {
+  H128Butterfly(values);
 #pragma unroll
   for (unsigned element = 0U; element < 4U; ++element) {
     values[element] *= kHadamardScale;
