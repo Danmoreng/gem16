@@ -536,7 +536,9 @@ void routed(const Routed& weights, const float* x, RoutedWork* work, float* y) {
 }
 void routed_batch(const Routed& weights, const float* x, RoutedWork* work, float* y, int tokens, size_t stride,
                   ExpertRoutes* routes, cudaStream_t stream, bool tensor, uint4* packed) {
-  project(weights.router, x, work->scores, false, tokens, stride, stream, tensor);
+  // The top-eight decision is discontinuous. Keep the reference FP32
+  // reduction order on the stored router weights for every prefill backend.
+  project(weights.router, x, work->scores, false, tokens, stride, stream);
   choose<<<tokens, 1, 0, stream>>>(work, weights.bias, stride);
   if (tokens > 1) {
     if (tensor)
