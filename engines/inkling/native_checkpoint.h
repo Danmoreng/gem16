@@ -1,0 +1,58 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+#include <cuda_runtime_api.h>
+
+namespace inkling {
+void check_cuda(cudaError_t status);
+struct Tensor {
+  size_t offset, bytes;
+  std::vector<size_t> shape;
+  std::string dtype;
+};
+struct Shard {
+  std::unique_ptr<std::byte[]> data;
+  size_t size, destination;
+};
+struct Checkpoint {
+  explicit Checkpoint(const std::filesystem::path& directory);
+  std::vector<Shard> shards;
+  std::map<std::string, Tensor> tensors;
+  size_t weight_bytes = 0;
+};
+struct Visit {
+  int layer, slots;
+  size_t cache_offset;
+};
+struct Plan {
+  explicit Plan(int capacity);
+  std::array<Visit,48> visits;
+  size_t cache_bytes = 0;
+  // Three historical inputs for each of K, V and both post-sublayer convolutions.
+  static constexpr size_t conv_bytes = 48 * 3 * (2*1024 + 2*2304) * sizeof(uint16_t);
+  static constexpr size_t bank_bytes = 128 * 2304 * sizeof(float);
+  static constexpr size_t work_bytes = 16 << 20;
+  static constexpr size_t desktop_reserve = 768 << 20;
+  size_t state_bytes() const { return cache_bytes + conv_bytes + bank_bytes + work_bytes; }
+};
+class DeviceBuffer {
+ public:
+  DeviceBuffer() = default;
+  DeviceBuffer(const DeviceBuffer&) = delete;
+  ~DeviceBuffer() { if (data) cudaFree(data); }
+  void allocate(size_t bytes);
+  std::byte* data = nullptr;
+};
+struct Resident {
+  Resident(Checkpoint& model, const Plan& plan);
+  DeviceBuffer weights, state;
+  size_t free_before, free_after_weights, free_after_state;
+};
+}
