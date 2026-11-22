@@ -115,12 +115,15 @@ void check_sampling(Checkpoint& model) {
       << "top_k_1=greedy source_logits=unchanged sampled_new_calls=0 seeded_reset=identical prefill_cancel=reset\n";
 }
 // Exercise each graph on both sides of its length boundary against eager dispatch.
-void check_graphs(Checkpoint& model, DecodeBackend decode = DecodeBackend::restored_k3) {
-  constexpr int stops[] = {1022, 1023, 1024, 1025, 2046, 2047, 2048, 2049};
-  constexpr int capacity = 2049;
+void check_graphs(Checkpoint& model, DecodeBackend decode = DecodeBackend::restored_k3, bool long_attention = false) {
+  constexpr int ring_stops[] = {1022, 1023, 1024, 1025, 2046, 2047, 2048, 2049};
+  constexpr int long_stops[] = {49152, 49153, 49154, 63999, 64000, 64001};
+  const auto stops = long_attention ? std::span<const int>(long_stops) : std::span<const int>(ring_stops);
+  const int capacity = stops.back();
   std::vector<int> ids(capacity);
   for (int i = 0; i < capacity; ++i) ids[i] = (371 + i * 1993) % vocabulary;
-  const auto prefill = decode == DecodeBackend::direct_k3 ? PrefillBackend::tensor_k3 : PrefillBackend::strict;
+  const auto prefill =
+      long_attention || decode == DecodeBackend::direct_k3 ? PrefillBackend::tensor_k3 : PrefillBackend::strict;
   Session session(model, capacity, false, prefill, decode);
   std::vector<float> expected(std::size(stops) * vocabulary), actual(vocabulary);
   for (bool eager : {true, false}) {
@@ -190,6 +193,10 @@ int main(int argc, char** argv) try {
   }
   if (argc == 3 && std::string_view(argv[2]) == "--direct-graphs") {
     check_graphs(model, DecodeBackend::direct_k3);
+    return 0;
+  }
+  if (argc == 3 && std::string_view(argv[2]) == "--long-attention-graphs") {
+    check_graphs(model, DecodeBackend::direct_k3, true);
     return 0;
   }
   if (argc == 3 && std::string_view(argv[2]) == "--wrap") {

@@ -16,6 +16,9 @@
 namespace inkling {
 namespace {
 constexpr int H = hidden_size;
+constexpr int long_attention_min = 49153;
+constexpr int long_attention_max = 64000;
+bool use_long_attention(int length) { return length >= long_attention_min && length <= long_attention_max; }
 #include "attention.cuh"
 
 struct Banks {
@@ -347,7 +350,7 @@ struct Session::Impl {
   int* host_id = nullptr;
   Stream stream;
   Blas blas;
-  Graph graphs[3];
+  Graph graphs[4];
   const DecodeStep* capture_step = nullptr;
   // Preallocated sampling inputs and CUB scratch for the exact output vocabulary.
   DeviceBuffer sampling_buffer;
@@ -483,7 +486,7 @@ struct Session::Impl {
     project(layer.k, f->input[1], f->k, true, rows, sizeof(Frame));
     project(layer.v, f->input[2], f->v, true, rows, sizeof(Frame));
   }
-  void attention(const Visit& visit, int index, const Layer& layer, Frame* f, int pos) {
+  void attention(const Visit& visit, int index, const Layer& layer, Frame* f, int pos, bool decode) {
     const bool full = visit.layer % 6 == 5;
     auto hist = conv + index * 3 * (2 * 1024 + 2 * H);
     const int* device_pos = capture_step ? &capture_step->position : nullptr;
@@ -504,7 +507,7 @@ struct Session::Impl {
                                              visit.slots);
     if (full && count >= 2048) {
       split_attention(rows, count, f->q, f->relative, layer.rel_table, scores, f->sinks, f->gate, attention_partials,
-                      w->attended, stream, device_pos);
+                      w->attended, stream, device_pos, decode && use_long_attention(count));
     } else {
       attention_scores<<<dim3((count + 7) / 8, 24), 256, 0, stream>>>(rows, visit.slots, pos, count, f->q, f->relative,
                                                                       layer.rel_table, scores, device_pos);
@@ -699,7 +702,7 @@ struct Session::Impl {
         prepare_mlp(visit, index, layer, frames, depth, rows, decode);
       } else {
         for (int r = 0; r < rows; ++r) {
-          attention(visit, index, layer, frames + r, position + r);
+          attention(visit, index, layer, frames + r, position + r, decode);
           prepare_mlp(visit, index, layer, frames + r, depth, 1, decode);
         }
       }
@@ -728,8 +731,9 @@ struct Session::Impl {
     trace_ready = trace && output;
   }
   void capture_graphs() {
-    const int positions[] = {std::min(255, plan.capacity - 1), 1023, std::min(8191, plan.capacity - 1)};
-    const int modes = 1 + (plan.capacity >= 1024) + (plan.capacity >= 2048);
+    const int positions[] = {std::min(255, plan.capacity - 1), 1023, std::min(8191, plan.capacity - 1),
+                             long_attention_min - 1};
+    const int modes = 1 + (plan.capacity >= 1024) + (plan.capacity >= 2048) + (plan.capacity >= long_attention_min);
     capture_step = &w->step;
     for (int i = 0; i < modes; ++i) {
       position = positions[i];
@@ -756,7 +760,8 @@ struct Session::Impl {
     int length = position + 1;
     DecodeStep step{id, position, 1.f + .1f * std::log(std::max(1.f, length / 8192.f))};
     set_step<<<1, 1, 0, stream>>>(&w->step, step);
-    check_cuda(cudaGraphLaunch(graphs[(length >= 1024) + (length >= 2048)].exec, stream));
+    const int graph = use_long_attention(length) ? 3 : (length >= 1024) + (length >= 2048);
+    check_cuda(cudaGraphLaunch(graphs[graph].exec, stream));
     ++position;
     trace_ready = false;
   }

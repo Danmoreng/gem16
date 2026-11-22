@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <vector>
@@ -154,6 +155,7 @@ void check_long() {
        sink = gate + 3072;
   auto out = sink + 24;
   auto profile = reinterpret_cast<BFloat*>(out + 3072);
+  auto dynamic_pos = reinterpret_cast<int*>(profile + 16 * 1024);
   setup<<<128, 128>>>(q, rel, profile, sink, gate);
   populate<<<cap, 128>>>(rows);
   std::vector<float> result(3072);
@@ -161,11 +163,15 @@ void check_long() {
   check_cuda(cudaEventCreate(&start));
   check_cuda(cudaEventCreate(&end));
   for (int count : {2048, 8192, 32769, 65536}) {
-    for (int split : {0, 1}) {
+    const int position = count - 1;
+    check_cuda(cudaMemcpy(dynamic_pos, &position, sizeof(position), cudaMemcpyHostToDevice));
+    std::vector<float> original_split(3072);
+    for (int split : {0, 1, 2, 3}) {
       check_cuda(cudaEventRecord(start));
       for (int repeat = 0; repeat < 3; ++repeat) {
         if (split)
-          split_attention(rows, count, q, rel, profile, scores, sink, gate, partials, out);
+          split_attention(rows, count, q, rel, profile, scores, sink, gate, partials, out, nullptr,
+                          split == 3 ? dynamic_pos : nullptr, split >= 2);
         else {
           attention_scores<<<dim3((count + 7) / 8, 24), 256>>>(rows, cap, count - 1, count, q, rel, profile, scores);
           attention_softmax<<<24, 256>>>(scores, sink, count);
@@ -178,6 +184,9 @@ void check_long() {
       check_cuda(cudaEventElapsedTime(&ms, start, end));
       std::cout << "global_context=" << count << " split=" << split << " operator_ms=" << ms / 3 << '\n';
       check_cuda(cudaMemcpy(result.data(), out, result.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      if (split == 1) original_split = result;
+      if (split >= 2 && std::memcmp(result.data(), original_split.data(), result.size() * sizeof(float)) != 0)
+        throw std::runtime_error("segmented softmax altered the global output");
       for (int head = 0; head < 24; ++head) {
         std::vector<float> probabilities(count);
         double denom = std::exp(.75);
