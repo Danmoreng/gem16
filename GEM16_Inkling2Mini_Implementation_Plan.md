@@ -65,6 +65,10 @@ build/inkling-native/inkling-test-ring
 build/inkling-native/inkling-validate-session "$compact" --wrap
 ```
 
+### Owner decision on single-request prefill, 22 November
+
+This decision supersedes the earlier scheduling of physical long-context fills immediately after native session bring-up. Resume 64K and longer measurements only after the complete calibrated K3 model achieves at least **1,000 prompt tokens/s**. The preferred target is **2,000 tokens/s or higher**. Measure a single uncached prompt through all 48 visits with INT8 K/V and the output head. Keep input IDs fixed, synchronize both timing boundaries, report prompt length, samples, output quality and peak VRAM. Expert-only microbenchmarks and throughput aggregated across requests do not satisfy this gate. The initial 64,512-token prompt run was stopped after about 20 minutes. No physical 64K completion or retrieval result was obtained.
+
 ### Single-request performance baseline
 
 Run `python3 -m engines.inkling.benchmark CHECKPOINT PROMPT.ids` from the repository root. Supply whitespace-separated tokenizer IDs. The default measures three runs of one warmed session with a reset before each run at capacity 65,536, with eight greedy outputs including any EOS. Prefill includes the last prompt position's vocabulary projection and a CUDA synchronization. Time to first token includes the host readback. Decode time covers the seven subsequent tokens. Telemetry samples total GPU usage (including the desktop) at approximately 100 ms intervals. The JSON includes each sample, output IDs, binary and input hashes, GPU and driver.
