@@ -1,0 +1,303 @@
+{
+  "parent": "92f8d99c3268e7d4853088b7aeae8aac879ae446",
+  "source_diff_sha256": "e34d206e539fa3ac2ae8ba5b2e2526bd98a1cb20719f0532667ad4814bc05527",
+  "gpu": "NVIDIA GeForce RTX 5080 Laptop GPU",
+  "driver": "620.70.06",
+  "arch": "sm_120a",
+  "nvcc": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2026 NVIDIA Corporation\nBuilt on Tue_Sep_01_08:45:21_PDT_2026\nCuda compilation tools, release 13.4, V13.4.92\nBuild cuda_13.4.r13.4/compiler.38855100_0",
+  "workload": {
+    "prompt_tokens": 31744,
+    "capacity": 32000,
+    "output_tokens": 256,
+    "warmup_prompt_tokens": 2048
+  },
+  "restored": {
+    "paired_gain_pct": [
+      2.403433598849003,
+      2.576716447715932,
+      2.590270700220465,
+      2.568454073041604,
+      2.6016916845241544
+    ],
+    "median_gain_pct": 2.576716447715932,
+    "parent_noise_pct": 0.07936160871543496,
+    "pairs": [
+      {
+        "parent": {
+          "prefill_s": 16.08344393,
+          "ttft_s": 16.08346544,
+          "decode_s": 25.6405018,
+          "decode_token_median_ms": 100.479701,
+          "decode_token_p95_ms": 100.746771,
+          "free_ready_bytes": 4268687360,
+          "free_end_bytes": 4268687360,
+          "decode_backend": "restored-k3",
+          "binary_sha256": "c2e64a536255bdc18024a90630f5d4de826c42caeb58b01f4f483332fea1e685",
+          "peak_device_mib": 11831.0
+        },
+        "candidate": {
+          "prefill_s": 16.2293478,
+          "ttft_s": 16.22936803,
+          "decode_s": 25.03871296,
+          "decode_token_median_ms": 98.18028,
+          "decode_token_p95_ms": 98.234342,
+          "free_ready_bytes": 4268687360,
+          "free_end_bytes": 4268687360,
+          "decode_backend": "restored-k3",
+          "binary_sha256": "4cb72328ff9889deb2b8193a55eb969e5677cafa035c6429390e0c8940af56d0",
+          "peak_device_mib": 11831.0
+        }
+      },
+      {
+        "parent": {
+          "prefill_s": 16.21604345,
+          "ttft_s": 16.21606418,
+          "decode_s": 25.6847632,
+          "decode_token_median_ms": 100.712337,
+          "decode_token_p95_ms": 100.763863,
+          "free_ready_bytes": 4268687360,
+          "free_end_bytes": 4268687360,
+          "decode_backend": "restored-k3",
+          "binary_sha256": "c2e64a536255bdc18024a90630f5d4de826c42caeb58b01f4f483332fea1e685",
+          "peak_device_mib": 11831.0
+        },
+        "candidate": {
+          "prefill_s": 16.22059196,
+          "ttft_s": 16.22061164,
+          "decode_s": 25.03956462,
+          "decode_token_median_ms": 98.182334,
+          "decode_token_p95_ms": 98.232659,
+          "free_ready_bytes": 4268687360,
+          "free_end_bytes": 4268687360,
+          "decode_backend": "restored-k3",
+          "binary_sha256": "4cb72328ff9889deb2b8193a55eb969e5677cafa035c6429390e0c8940af56d0",
+          "peak_device_mib": 11831.0
+        }
+      },
+      {
+        "parent": {
+          "prefill_s": 16.22311927,
+          "ttft_s": 16.22313987,
+          "decode_s": 25.68420184,
+          "decode_token_median_ms": 100.710664,
+          "decode_token_p95_ms": 100.762861,
+          "free_ready_bytes": 4268687360,
+          "free_end_bytes": 4268687360,
+          "decode_backend": "restored-k3",
+          "binary_sha256": "c2e64a536255bdc18024a90630f5d4de826c42caeb58b01f4f483332fea1e685",
+          "peak_device_mib": 11831.0
+        },
+        "candidate": {
+          "prefill_s": 16.21331734,
+          "ttft_s": 16.21333026,
+          "decode_s": 25.0357092,
+          "decode_token_median_ms": 98.169781,
+          "decode_token_p95_ms": 98.219414,
+          "free_ready_bytes": 4268687360,
+          "free_end_bytes": 4268687360,
+          "decode_backend": "restored-k3",
+          "binary_sha256": "4cb72328ff9889deb2b8193a55eb969e5677cafa035c6429390e0c8940af56d0",
+          "peak_device_mib": 11831.0
+        }
+      },
+      {
+        "parent": {
+          "prefill_s": 16.23386219,
+          "ttft_s": 16.23388275,
+          "decode_s": 25.68577255,
+          "decode_token_median_ms": 100.720001,
+          "decode_token_p95_ms": 100.770816,
+          "free_ready_bytes": 4268687360,
+          "free_end_bytes": 4268687360,
+          "decode_backend": "restored-k3",
+          "binary_sha256": "c2e64a536255bdc18024a90630f5d4de826c42caeb58b01f4f483332fea1e685",
+          "peak_device_mib": 11831.0
+        },
+        "candidate": {
+          "prefill_s": 16.2254589,
+          "ttft_s": 16.22547976,
+          "decode_s": 25.04256575,
+          "decode_token_median_ms": 98.196691,
+          "decode_token_p95_ms": 98.246164,
+          "free_ready_bytes": 4268687360,
+          "free_end_bytes": 4268687360,
+          "decode_backend": "restored-k3",
+          "binary_sha256": "4cb72328ff9889deb2b8193a55eb969e5677cafa035c6429390e0c8940af56d0",
+          "peak_device_mib": 11831.0
+        }
+      },
+      {
+        "parent": {
+          "prefill_s": 16.23245456,
+          "ttft_s": 16.23247531,
+          "decode_s": 25.68887231,
+          "decode_token_median_ms": 100.726904,
+          "decode_token_p95_ms": 100.784542,
+          "free_ready_bytes": 4268687360,
+          "free_end_bytes": 4268687360,
+          "decode_backend": "restored-k3",
+          "binary_sha256": "c2e64a536255bdc18024a90630f5d4de826c42caeb58b01f4f483332fea1e685",
+          "peak_device_mib": 11831.0
+        },
+        "candidate": {
+          "prefill_s": 16.21918732,
+          "ttft_s": 16.21919968,
+          "decode_s": 25.03747442,
+          "decode_token_median_ms": 98.178337,
+          "decode_token_p95_ms": 98.229612,
+          "free_ready_bytes": 4268687360,
+          "free_end_bytes": 4268687360,
+          "decode_backend": "restored-k3",
+          "binary_sha256": "4cb72328ff9889deb2b8193a55eb969e5677cafa035c6429390e0c8940af56d0",
+          "peak_device_mib": 11831.0
+        }
+      }
+    ],
+    "prompt_sha256": "85613d2e4dcfc8c19f6e90a8e0a5204e25da06ff495c245528cb9e198805a3b5",
+    "checkpoint_manifest_sha256": "443ab8c9310d041fef4967c7418a43c22d6ca650387d95bac27d466122be1af5"
+  },
+  "direct_screen": {
+    "paired_gain_pct": [
+      2.7354511797796466
+    ],
+    "median_gain_pct": 2.7354511797796466,
+    "parent_noise_pct": null,
+    "pairs": [
+      {
+        "parent": {
+          "prefill_s": 16.1925363,
+          "ttft_s": 16.19255689,
+          "decode_s": 8.341828027,
+          "decode_token_median_ms": 32.702889,
+          "decode_token_p95_ms": 32.757932,
+          "free_ready_bytes": 4262395904,
+          "free_end_bytes": 4262395904,
+          "decode_backend": "direct-k3",
+          "binary_sha256": "c2e64a536255bdc18024a90630f5d4de826c42caeb58b01f4f483332fea1e685",
+          "peak_device_mib": 11837.0
+        },
+        "candidate": {
+          "prefill_s": 16.23986551,
+          "ttft_s": 16.23988688,
+          "decode_s": 8.119717129,
+          "decode_token_median_ms": 31.837647,
+          "decode_token_p95_ms": 31.886649,
+          "free_ready_bytes": 4262395904,
+          "free_end_bytes": 4262395904,
+          "decode_backend": "direct-k3",
+          "binary_sha256": "4cb72328ff9889deb2b8193a55eb969e5677cafa035c6429390e0c8940af56d0",
+          "peak_device_mib": 11837.0
+        }
+      }
+    ],
+    "prompt_sha256": "85613d2e4dcfc8c19f6e90a8e0a5204e25da06ff495c245528cb9e198805a3b5",
+    "checkpoint_manifest_sha256": "443ab8c9310d041fef4967c7418a43c22d6ca650387d95bac27d466122be1af5"
+  },
+  "exact_prefill": {
+    "phase": "prefill",
+    "logit_count": 200058,
+    "positions": [
+      1024,
+      2048,
+      3072,
+      4096,
+      5120,
+      6144,
+      7168,
+      8192
+    ],
+    "token_sha256": "55227d100bdaf2a99d7b2da8d6c48fb299888124de21d1dcbf59be7961d9d85e",
+    "checkpoint_manifest_sha256": "443ab8c9310d041fef4967c7418a43c22d6ca650387d95bac27d466122be1af5",
+    "parent": {
+      "binary_sha256": "c2e64a536255bdc18024a90630f5d4de826c42caeb58b01f4f483332fea1e685",
+      "logit_sha256": "033af33d55a9ab0bcfe0e508ca8195c3ce98427bb90c1fab8b153dfd19e3e97c"
+    },
+    "candidate": {
+      "binary_sha256": "4cb72328ff9889deb2b8193a55eb969e5677cafa035c6429390e0c8940af56d0",
+      "logit_sha256": "033af33d55a9ab0bcfe0e508ca8195c3ce98427bb90c1fab8b153dfd19e3e97c"
+    },
+    "same": true
+  },
+  "exact_restored_decode": {
+    "phase": "decode",
+    "logit_count": 200058,
+    "token_sha256": "61035f9646d59bcfba6fa5cbbfebdaa8c2889963db744c533a5b0accf0cad3d4",
+    "checkpoint_manifest_sha256": "443ab8c9310d041fef4967c7418a43c22d6ca650387d95bac27d466122be1af5",
+    "parent": {
+      "binary_sha256": "c2e64a536255bdc18024a90630f5d4de826c42caeb58b01f4f483332fea1e685",
+      "logit_sha256": "0bd1973bbdf8e6c1aa40daf081a4093a8a49c008a3c25f8b4bb15a01465d0421"
+    },
+    "candidate": {
+      "binary_sha256": "4cb72328ff9889deb2b8193a55eb969e5677cafa035c6429390e0c8940af56d0",
+      "logit_sha256": "0bd1973bbdf8e6c1aa40daf081a4093a8a49c008a3c25f8b4bb15a01465d0421"
+    },
+    "same": true,
+    "position_count": 256
+  },
+  "dispatch": {
+    "parent": {
+      "binary_sha256": "c2e64a536255bdc18024a90630f5d4de826c42caeb58b01f4f483332fea1e685",
+      "nsys": "NVIDIA Nsight Systems version 2026.5.2.323-265239015215v0",
+      "k3": {
+        "restored_gate_up": [
+          12240,
+          12094732636
+        ],
+        "restored_down": [
+          12240,
+          6072706133
+        ]
+      },
+      "head": [
+        [
+          [
+            "inkling::<unnamed>::project_kernel(inkling::Matrix, const float *, float *, bool, int, unsigned long)",
+            12504,
+            1,
+            1,
+            28
+          ],
+          [
+            255,
+            376911443
+          ]
+        ]
+      ]
+    },
+    "candidate": {
+      "binary_sha256": "4cb72328ff9889deb2b8193a55eb969e5677cafa035c6429390e0c8940af56d0",
+      "nsys": "NVIDIA Nsight Systems version 2026.5.2.323-265239015215v0",
+      "k3": {
+        "restored_gate_up": [
+          12240,
+          11812165792
+        ],
+        "restored_down": [
+          12240,
+          5930016440
+        ]
+      },
+      "head": [
+        [
+          [
+            "inkling::<unnamed>::project_fp8_head(inkling::Matrix, const float *, float *)",
+            12504,
+            1,
+            1,
+            36
+          ],
+          [
+            255,
+            149383962
+          ]
+        ]
+      ]
+    }
+  },
+  "pending": [
+    "Direct-K3 five-pair 32K confirmation and full continuation",
+    "64K confirmation for both modes",
+    "focused CUDA sanitizers and final product checks",
+    "D5"
+  ]
+}

@@ -710,7 +710,7 @@ struct Session::Impl {
     stack.states[stack.count++] = f->h;
     read_bank(stack, final_query, f->sub);
     rms<<<1, 512, 0, stream>>>(f->sub, final_norm, f->input[0], true);
-    project(head, f->input[0], w->logits);
+    project_vocab(head, f->input[0], w->logits, stream);
     cap_logits<<<(vocabulary + 255) / 256, 256, 0, stream>>>(w->logits);
     argmax<<<1, 256, 0, stream>>>(w->logits, &w->next);
   }

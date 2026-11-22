@@ -52,6 +52,7 @@ void project_controller_down_prefill(std::span<const Matrix> weights, const void
 // The optional BF16 input has contiguous rows of matrix.cols elements.
 void project(Matrix matrix, const float* x, float* y, bool round_output = true, int rows = 1, size_t stride = 0,
              cudaStream_t stream = 0, bool tensor = false, const void* packed_input = nullptr);
+void project_vocab(Matrix matrix, const float* x, float* y, cudaStream_t stream);
 struct RoutedCapture {
   float* gate;
   float* activated;

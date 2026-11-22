@@ -83,6 +83,32 @@ __global__ void project_forget_gain_kernel(Matrix forget, Matrix gain, const flo
     g[row] = gs;
   }
 }
+__global__ void project_fp8_head(Matrix w, const float* input, float* output) {
+  constexpr int width = 2304, lanes = 16, tile = 4 * lanes;
+  __shared__ float x[width];
+  for (int k = threadIdx.x; k < width; k += blockDim.x) x[k] = input[k];
+  __syncthreads();
+  const int row = (blockIdx.x * blockDim.x + threadIdx.x) / lanes;
+  if (row >= w.rows) return;
+  const int lane = threadIdx.x % lanes;
+  const unsigned mask = __activemask();
+  const auto* words = static_cast<const uint32_t*>(w.data) + size_t(row) * (width / 4);
+  const float scale = float(static_cast<const __nv_bfloat16*>(w.scales)[row]);
+  float sum = 0;
+  for (int k = 0; k < width; k += tile) {
+    const uint32_t word = words[k / 4 + lane];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      // Redistribute the contiguous load to the scalar head's original lanes.
+      const uint32_t group = __shfl_sync(mask, word, lane / 4 + j * (lanes / 4), lanes);
+      __nv_fp8_e4m3 weight;
+      weight.__x = (group >> ((lane % 4) * 8)) & 255;
+      sum = fmaf(x[k + j * lanes + lane], bf(float(weight) * scale), sum);
+    }
+  }
+  for (int n = lanes / 2; n; n /= 2) sum += __shfl_down_sync(mask, sum, n, lanes);
+  if (!lane) output[row] = bf(sum);
+}
 struct ControllerDownWeights {
   const void* data[3];
 };
@@ -325,8 +351,31 @@ __global__ void quantize(const float* x, int width, const float* peaks, bool nv,
   }
   out[at] = bf(inner);
 }
+// All eight states used by one MMA lane fit in the same two aligned words.
+__device__ __forceinline__ void decode_lane8(uint32_t payload, int lane, uint32_t (&b)[4]) {
+  const unsigned end = (lane + 1) * 24, last = (end - 1) / 32, shift = (-end) & 31;
+  uint32_t lo = __shfl_sync(0xffffffff, payload, last);
+  uint32_t hi = __shfl_sync(0xffffffff, payload, last == 0 ? 23 : last - 1);
+  uint32_t window = __funnelshift_r(lo, hi, shift), prefix = hi >> shift;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    unsigned a = __funnelshift_r(window, prefix, 21 - 6 * j) & 65535;
+    unsigned v = __funnelshift_r(window, prefix, 18 - 6 * j) & 65535;
+    auto h = decode_3inst_2<2>(a, v);
+    b[j] = uint32_t(__half_as_ushort(__low2half(h))) | (uint32_t(__half_as_ushort(__high2half(h))) << 16);
+  }
+}
+template <bool single>
+__device__ __forceinline__ int fixed_index(int row, int column) {
+  // Each lane reads four consecutive values. Interleave the four column
+  // planes so each H128 pass addresses 32 banks for a 32-lane read.
+  if constexpr (single)
+    column = (column % 4) * 32 + ((row / 4 + column / 4) % 32);
+  return row * 129 + column;
+}
 // Reconstruct one 128 by 128 tile in shared memory, round at the same
 // BF16 weight boundary as compact.py, then consume it in this same CTA.
+template <bool single>
 __device__ __forceinline__ void restore_tile(float* tile, const std::byte* codes, int ib, int ob, const half* suh,
                                              const half* svh, float factor) {
   auto fixed = reinterpret_cast<int32_t*>(tile);
@@ -337,30 +386,35 @@ __device__ __forceinline__ void restore_tile(float* tile, const std::byte* codes
     const size_t index = size_t(ib / 16 + tile_row) * (2304 / 16) + ob / 16 + warp;
     auto words = reinterpret_cast<const uint32_t*>(codes) + index * 24;
     uint32_t word = lane < 24 ? words[lane] : 0;
+    uint32_t decoded[4];
+    if constexpr (single) decode_lane8(word, lane, decoded);
 #pragma unroll
     for (unsigned j = 0; j < 8; j += 2) {
-      auto pair = __half22float2(DecodeAdjacentStates<3>(word, lane * 8 + j));
+      const auto state = single ? half2_uint32(decoded[j / 2]).as_half2 : DecodeAdjacentStates<3>(word, lane * 8 + j);
+      auto pair = __half22float2(state);
       int row = tile_row * 16 + (lane % 4) * 2 + (j & 2 ? 8 : 0);
       int col = warp * 16 + lane / 4 + (j & 4 ? 8 : 0);
-      fixed[row * 129 + col] = __float2int_rn(pair.x * 0x1p17f);
-      fixed[(row + 1) * 129 + col] = __float2int_rn(pair.y * 0x1p17f);
+      fixed[fixed_index<single>(row, col)] = __float2int_rn(pair.x * 0x1p17f);
+      fixed[fixed_index<single>(row + 1, col)] = __float2int_rn(pair.y * 0x1p17f);
     }
   }
   __syncwarp();
   for (int column = warp * 16; column < (warp + 1) * 16; ++column) {
     int a[4];
-    for (int j = 0; j < 4; ++j) a[j] = fixed[(lane * 4 + j) * 129 + column];
+    for (int j = 0; j < 4; ++j) a[j] = fixed[fixed_index<single>(lane * 4 + j, column)];
     H128Butterfly(a);
-    for (int j = 0; j < 4; ++j) fixed[(lane * 4 + j) * 129 + column] = a[j];
+    for (int j = 0; j < 4; ++j) fixed[fixed_index<single>(lane * 4 + j, column)] = a[j];
   }
   __syncthreads();
   for (int row = warp; row < 128; row += 8) {
     int column_sums[4];
     bool bounded = true;
     for (int j = 0; j < 4; ++j) {
-      column_sums[j] = fixed[row * 129 + lane * 4 + j];
+      column_sums[j] = fixed[fixed_index<single>(row, lane * 4 + j)];
       bounded &= abs(column_sums[j]) < (1 << 24);
     }
+    // With the swizzle, the dense BF16 stores may reuse another lane's input.
+    if constexpr (single) __syncwarp();
     float row_scale = __half2float(suh[ib + row]);
     // The maximum absolute intermediate of a Sylvester transform is
     // bounded by the sum of absolute inputs. Use int32 whenever all 128
@@ -468,7 +522,7 @@ __global__ void k3_tile(K3 w, int inputs, RoutedWork* work, size_t stride, const
   int ob = blockIdx.x * 128, col = threadIdx.x % 128;
   float accum[Rows][8]{};
   for (int ib = 0; ib < inputs; ib += 128) {
-    restore_tile(tile, codes, ib, ob, suh, svh, factor);
+    restore_tile<Rows == 1>(tile, codes, ib, ob, suh, svh, factor);
 #pragma unroll
     for (int row = 0; row < Rows; ++row) {
       if (row >= count) break;
@@ -539,20 +593,6 @@ __device__ __forceinline__ void f16_mma(float (&out)[4], uint32_t a0, uint32_t a
       "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
       : "+f"(out[0]), "+f"(out[1]), "+f"(out[2]), "+f"(out[3])
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-// All eight states used by one MMA lane fit in the same two aligned words.
-__device__ __forceinline__ void decode_lane8(uint32_t payload, int lane, uint32_t (&b)[4]) {
-  const unsigned end = (lane + 1) * 24, last = (end - 1) / 32, shift = (-end) & 31;
-  uint32_t lo = __shfl_sync(0xffffffff, payload, last);
-  uint32_t hi = __shfl_sync(0xffffffff, payload, last == 0 ? 23 : last - 1);
-  uint32_t window = __funnelshift_r(lo, hi, shift), prefix = hi >> shift;
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    unsigned a = __funnelshift_r(window, prefix, 21 - 6 * j) & 65535;
-    unsigned v = __funnelshift_r(window, prefix, 18 - 6 * j) & 65535;
-    auto h = decode_3inst_2<2>(a, v);
-    b[j] = uint32_t(__half_as_ushort(__low2half(h))) | (uint32_t(__half_as_ushort(__high2half(h))) << 16);
-  }
 }
 __global__ void rotated_expert(K3 w, int inputs, RoutedWork* work, size_t stride, const ExpertRoutes* routes,
                                uint4* packed, bool down) {
@@ -785,6 +825,12 @@ void project(Matrix w, const float* x, float* y, bool round_output, int rows, si
 
   int lanes = w.rows >= 1024 ? (w.cols == 64 ? 8 : 16) : 32;
   project_kernel<<<dim3((w.rows * lanes + 255) / 256, rows), 256, 0, stream>>>(w, x, y, round_output, lanes, stride);
+}
+void project_vocab(Matrix w, const float* x, float* y, cudaStream_t stream) {
+  if (w.type == Matrix::FP8 && w.cols == 2304 && reinterpret_cast<uintptr_t>(w.data) % alignof(uint32_t) == 0)
+    project_fp8_head<<<(w.rows + 15) / 16, 256, 0, stream>>>(w, x, y);
+  else
+    project(w, x, y, true, 1, 0, stream);
 }
 void routed(const Routed& weights, const float* x, RoutedWork* work, float* y, RoutedCapture capture) {
   routed_batch(weights, x, work, y, 1, 0, nullptr, nullptr, false, nullptr, &capture);
