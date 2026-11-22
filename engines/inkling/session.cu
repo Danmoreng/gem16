@@ -246,6 +246,10 @@ __global__ void argmax(const float* logits, int* result) {
 struct GateWeights {
   Matrix down, forget, gain;
 };
+struct ControllerInputs {
+  float concat[3][2 * H], rank[3][64];
+};
+static_assert(sizeof(ControllerInputs) <= sizeof(ExpertRoutes) && alignof(ControllerInputs) <= alignof(ExpertRoutes));
 struct Layer {
   Routed moe;
   Matrix q, k, v, rel, gate, out, sink, kdyn, vdyn;
@@ -443,15 +447,26 @@ struct Session::Impl {
                                            sizeof(Frame) / 4, &zero, out, H, sizeof(Frame) / 4, rows));
     }
   }
-  void mix(GateWeights control, float* input, const float* msg, int rows) {
+  void mix_output(GateWeights control, float* input, const float* msg, const float* rank, int rows, bool decode) {
+    const auto f = frames;
+    if (decode)
+      project_forget_gain(control.forget, control.gain, rank, f->forget, f->gain, stream);
+    else {
+      project(control.forget, rank, f->forget, false, rows, sizeof(Frame));
+      project(control.gain, rank, f->gain, false, rows, sizeof(Frame));
+    }
+    gate_mix<<<dim3(18, 1, rows), 128, 0, stream>>>(input, msg, f->forget, f->gain);
+  }
+  void mix(GateWeights control, float* input, const float* msg, int rows, bool decode) {
     auto f = frames;
     auto grid = dim3(1, 1, rows);
     rms<<<grid, 512, 0, stream>>>(input, nullptr, f->concat, true);
     rms<<<grid, 512, 0, stream>>>(msg, nullptr, f->concat + H, true);
-    project(control.down, f->concat, f->rank, true, rows, sizeof(Frame));
-    project(control.forget, f->rank, f->forget, false, rows, sizeof(Frame));
-    project(control.gain, f->rank, f->gain, false, rows, sizeof(Frame));
-    gate_mix<<<dim3(18, 1, rows), 128, 0, stream>>>(input, msg, f->forget, f->gain);
+    if (decode)
+      project_controller_down(control.down, f->concat, f->rank, stream);
+    else
+      project(control.down, f->concat, f->rank, true, rows, sizeof(Frame));
+    mix_output(control, input, msg, f->rank, rows, decode);
   }
   void project_attention(const Layer& layer, int rows) {
     auto f = frames;
@@ -562,7 +577,7 @@ struct Session::Impl {
     project(l.out, f->attended, f->sub, true, rows, sizeof(Frame));
     conv_rows(f->sub, hist + 6 * 1024, H, l.post_attn, nullptr, rows);
   }
-  void prepare_visit(int index, const Layer& layer, Frame* f, int depth, int rows) {
+  void prepare_visit(int index, const Layer& layer, Frame* f, int depth, int rows, bool decode) {
     auto bank = &f->bank;
     if (index == 6) copy_hidden(bank->pre, f->h, rows);
     if (index == 18 || index == 30) {
@@ -591,12 +606,27 @@ struct Session::Impl {
       copy_hidden(f->msg[3], f->msg[1], rows);
       read_bank(previous, layer.kv_messages, f->msg[1], 2, rows);
     }
+    ControllerInputs* controls = nullptr;
+    if (messages && decode) {
+      // Routing reclaims this storage later, after the controllers finish.
+      controls = reinterpret_cast<ControllerInputs*>(&w->routes);
+      Matrix down[3];
+      for (int j = 0; j < 3; ++j) {
+        rms<<<1, 512, 0, stream>>>(f->input[j], nullptr, controls->concat[j], true);
+        rms<<<1, 512, 0, stream>>>(f->msg[j], nullptr, controls->concat[j] + H, true);
+        down[j] = layer.control[j].down;
+      }
+      project_controller_down(down, controls->concat[0], controls->rank[0], stream);
+    }
     for (int j = 0; j < 3; ++j) {
-      if (messages) mix(layer.control[j], f->input[j], f->msg[j], rows);
+      if (controls)
+        mix_output(layer.control[j], f->input[j], f->msg[j], controls->rank[j], 1, true);
+      else if (messages)
+        mix(layer.control[j], f->input[j], f->msg[j], rows, decode);
       rms<<<dim3(1, 1, rows), 512, 0, stream>>>(f->input[j], layer.norms[j], f->input[j], true);
     }
   }
-  void prepare_mlp(const Visit& visit, int index, const Layer& layer, Frame* f, int depth, int rows) {
+  void prepare_mlp(const Visit& visit, int index, const Layer& layer, Frame* f, int depth, int rows, bool decode) {
     auto bank = &f->bank;
     bool messages = index >= 18 && index < 42;
     bool boundary = visit.layer % 6 == 0;
@@ -607,7 +637,7 @@ struct Session::Impl {
     for (int j = 0; j < depth; ++j) stack.states[j] = bank->history[j];
     stack.states[stack.count++] = f->residual;
     read_bank(stack, layer.mlp_query, f->input[3], 1, rows);
-    if (messages) mix(layer.control[3], f->input[3], f->msg[3], rows);
+    if (messages) mix(layer.control[3], f->input[3], f->msg[3], rows, decode);
     rms<<<dim3(1, 1, rows), 512, 0, stream>>>(f->input[3], layer.mlp_norm, f->input[3], true);
   }
   void finish_visit(int index, const Layer& layer, Frame* f, int pos, bool record) {
@@ -638,7 +668,8 @@ struct Session::Impl {
   void chunk(std::span<const int> ids, bool output, LogitObserver observer = nullptr, void* context = nullptr,
              bool eager_decode = false) {
     const int rows = static_cast<int>(ids.size());
-    const bool direct = decode_backend == DecodeBackend::direct_k3 && (capture_step || eager_decode);
+    const bool decode = capture_step || eager_decode;
+    const bool direct = decode_backend == DecodeBackend::direct_k3 && decode;
     if (rows > 1 && plan.backend == PrefillBackend::tensor_k3) {
       for (int first = 0; first < rows; first += 64) {
         PromptIds packed{};
@@ -659,17 +690,17 @@ struct Session::Impl {
       if (index == 18 || index == 30) depth = 1;
       const bool tensor = plan.backend == PrefillBackend::tensor_k3;
       if (tensor)
-        prepare_visit(index, layer, frames, depth, rows);
+        prepare_visit(index, layer, frames, depth, rows, decode);
       else
-        for (int r = 0; r < rows; ++r) prepare_visit(index, layer, frames + r, depth, 1);
+        for (int r = 0; r < rows; ++r) prepare_visit(index, layer, frames + r, depth, 1, decode);
       project_attention(layer, rows);
       if (tensor && rows > 1) {
         attention_rows(visit, index, layer, rows);
-        prepare_mlp(visit, index, layer, frames, depth, rows);
+        prepare_mlp(visit, index, layer, frames, depth, rows, decode);
       } else {
         for (int r = 0; r < rows; ++r) {
           attention(visit, index, layer, frames + r, position + r);
-          prepare_mlp(visit, index, layer, frames + r, depth, 1);
+          prepare_mlp(visit, index, layer, frames + r, depth, 1, decode);
         }
       }
       if (visit.layer % 6 == 0) ++depth;

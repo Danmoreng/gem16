@@ -59,6 +59,49 @@ __global__ void project_kernel(Matrix w, const float* x, float* y, bool round_ou
   for (int n = lanes / 2; n; n /= 2) sum += __shfl_down_sync(__activemask(), sum, n, lanes);
   if (!lane) y[row] = round_output ? bf(sum) : sum;
 }
+__global__ void project_forget_gain_kernel(Matrix forget, Matrix gain, const float* x, float* f, float* g) {
+  constexpr int lanes = 8, cols = 64;
+  const int row = (blockIdx.x * blockDim.x + threadIdx.x) / lanes;
+  if (row >= forget.rows) return;
+  const int lane = threadIdx.x % lanes, start = lane * lanes;
+  const auto* fw = static_cast<const __nv_bfloat16*>(forget.data) + row * cols;
+  const auto* gw = static_cast<const __nv_bfloat16*>(gain.data) + row * cols;
+  float fs = 0, gs = 0;
+#pragma unroll
+  for (int k = start; k < start + lanes; ++k) {
+    const float value = x[k];
+    fs = fmaf(value, float(fw[k]), fs);
+    gs = fmaf(value, float(gw[k]), gs);
+  }
+  const unsigned mask = __activemask();
+  for (int n = lanes / 2; n; n /= 2) {
+    fs += __shfl_down_sync(mask, fs, n, lanes);
+    gs += __shfl_down_sync(mask, gs, n, lanes);
+  }
+  if (!lane) {
+    f[row] = fs;
+    g[row] = gs;
+  }
+}
+struct ControllerDownWeights {
+  const void* data[3];
+};
+const void* controller_down_data(Matrix weight) {
+  if (weight.type != Matrix::BF16 || weight.rows != 64 || weight.cols != 4608)
+    throw std::runtime_error("unsupported Inkling controller down shape");
+  return weight.data;
+}
+__global__ void project_controller_down_kernel(ControllerDownWeights weights, const float* input, float* output) {
+  constexpr int cols = 4608, rows = 64, lanes = 32;
+  const int group = blockIdx.y, row = (blockIdx.x * blockDim.x + threadIdx.x) / lanes;
+  const int lane = threadIdx.x % lanes;
+  const auto* w = static_cast<const __nv_bfloat16*>(weights.data[group]) + row * cols;
+  const auto* x = input + group * cols;
+  float sum = 0;
+  for (int k = lane; k < cols; k += lanes) sum = fmaf(x[k], float(w[k]), sum);
+  for (int n = lanes / 2; n; n /= 2) sum += __shfl_down_sync(0xffffffff, sum, n);
+  if (!lane) output[group * rows + row] = bf(sum);
+}
 template <bool fp8, bool wide_weights = false, bool packed_a = false>
 __global__ void dense_prefill(Matrix w, const float* input, float* output, bool rounded, int rows, size_t stride,
                               const __nv_bfloat16* packed_input) {
@@ -629,6 +672,21 @@ Routed::Routed(const Bindings& b, int layer) {
 void initialize_operators() {
   check_cuda(cudaFuncSetAttribute(k3_tile<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
   check_cuda(cudaFuncSetAttribute(k3_tile<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
+}
+void project_forget_gain(Matrix forget, Matrix gain, const float* x, float* f, float* g, cudaStream_t stream) {
+  if (forget.type != Matrix::BF16 || gain.type != Matrix::BF16 || forget.cols != 64 || gain.cols != 64 ||
+      forget.rows != gain.rows)
+    throw std::runtime_error("unsupported Inkling controller shape");
+  project_forget_gain_kernel<<<(forget.rows + 31) / 32, 256, 0, stream>>>(forget, gain, x, f, g);
+}
+void project_controller_down(const Matrix (&weights)[3], const float* x, float* rank, cudaStream_t stream) {
+  const ControllerDownWeights matrices{{controller_down_data(weights[0]), controller_down_data(weights[1]),
+                                          controller_down_data(weights[2])}};
+  project_controller_down_kernel<<<dim3(32, 3), 64, 0, stream>>>(matrices, x, rank);
+}
+void project_controller_down(Matrix weights, const float* x, float* rank, cudaStream_t stream) {
+  const ControllerDownWeights matrices{{controller_down_data(weights), nullptr, nullptr}};
+  project_controller_down_kernel<<<32, 64, 0, stream>>>(matrices, x, rank);
 }
 void project(Matrix w, const float* x, float* y, bool round_output, int rows, size_t stride, cudaStream_t stream,
              bool tensor, const void* packed_input) {
