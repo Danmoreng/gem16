@@ -77,6 +77,8 @@ ServerConfig SavedServerSelection(const std::string& record,
   c.vision_soft_token_budget = static_cast<int>(vision);
   c.greedy = Flag(data, "greedy");
   c.mtp_adaptive = Flag(data, "adaptive");
+  c.inkling_tensor_prefill = selected == ModelProfile::kInkling2MiniK3 &&
+                             data.find("tensor_prefill") && Flag(data, "tensor_prefill");
   if (const auto sessions = data.find("max_sessions")) {
     if (!sessions->is_integer() || sessions->as_integer() < 1 ||
         sessions->as_integer() > 2)

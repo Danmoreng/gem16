@@ -179,6 +179,7 @@ void ApplyProfileDefaults(ServerConfig& config, ModelProfile profile) {
   config.max_context_tokens = 32768;
   config.mtp_draft_tokens = 2;
   config.mtp_adaptive = false;
+  config.inkling_tensor_prefill = profile == ModelProfile::kInkling2MiniK3;
   config.vision_soft_token_budget = 280;
   config.vision_directory.clear();
   if (profile == ModelProfile::kInkling2MiniK3) {
@@ -276,6 +277,8 @@ StudioSettings LoadSettings() {
       else if (key == "max_context") result.server.max_context_tokens = std::stoll(value);
       else if (key == "max_sessions")
         result.server.max_sessions = std::clamp(std::stoi(value), 1, 2);
+      else if (key == "inkling_tensor_prefill")
+        result.server.inkling_tensor_prefill = ParseBool(value, false);
       else if (key == "mtp_adaptive")
         result.server.mtp_adaptive =
             ParseBool(value, result.server.mtp_adaptive);
@@ -333,6 +336,7 @@ bool SaveSettings(const StudioSettings& settings) {
          << "port=" << server.port << '\n'
          << "max_context=" << server.max_context_tokens << '\n'
          << "max_sessions=" << server.max_sessions << '\n'
+         << "inkling_tensor_prefill=" << (server.inkling_tensor_prefill ? 1 : 0) << '\n'
          << "mtp_adaptive=" << (server.mtp_adaptive ? 1 : 0) << '\n'
          << "mtp_draft_tokens=" << server.mtp_draft_tokens << '\n'
          << "vision_soft_token_budget=" << server.vision_soft_token_budget

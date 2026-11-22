@@ -1871,7 +1871,7 @@ void StudioApp::DrawModels() {
   }
 #ifdef __linux__
   if (install.For(ModelProfile::kInkling2MiniK3).Ready()) {
-    if (ImGui::Button("Use local Inkling 2 Mini K3 (experimental)"))
+    if (ImGui::Button("Use experimental Inkling K3 with Tensor Core prefill"))
       SelectProfile(ModelProfile::kInkling2MiniK3);
   }
 #endif
@@ -1987,6 +1987,8 @@ void StudioApp::DrawServer() {
     if (ImGui::Combo("##vision-budget", &budget_index, budget_labels, 3))
       settings_.server.vision_soft_token_budget = budget_values[budget_index];
   }
+  if (settings_.server.profile == ModelProfile::kInkling2MiniK3)
+    ImGui::Checkbox("Tensor Core prompt prefill", &settings_.server.inkling_tensor_prefill);
   ImGui::Checkbox("Greedy sampling", &settings_.server.greedy);
   ImGui::SameLine(0, Ui(18));
   CapabilityChip(settings_.server.mtp_draft_tokens == 0 ? "MTP disabled" : "GPU MTP enabled",

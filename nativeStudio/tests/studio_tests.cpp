@@ -1,5 +1,7 @@
 #include "api_client.h"
 #include "chat_history.h"
+#include "chat_store.h"
+#include "model_selection.h"
 #include "fonts.h"
 #include "gem16_logo.generated.h"
 #include "image_texture.h"
@@ -241,14 +243,29 @@ bool TestInklingSelection() {
   health.text_only=true;
   health.qualification_state="experimental";
   health.session_limit=1;
+  if (std::ranges::find(command,"--tensor-prefill")==command.end()) return false;
+  health.prefill_backend="tensor-k3";
   health.kv_cache="int8";
   health.max_context_tokens=config.max_context_tokens;
   health.sampling_enabled=!config.greedy;
   if(!HealthCompatibilityError(config,health).empty() ||
       AttachmentPolicyError(config.profile,MediaKind::kImage,0).empty() ||
       !AttachmentPolicyError(config.profile,MediaKind::kDocument,0).empty()) return false;
+  config.inkling_tensor_prefill=false;
+  if(HealthCompatibilityError(config,health).empty()) return false;
+  const auto strict_command=BuildServerCommand(config);
+  if(std::ranges::find(strict_command,"--tensor-prefill")!=strict_command.end()) return false;
+  health.prefill_backend="strict";
+  if(!HealthCompatibilityError(config,health).empty()) return false;
   health.kv_cache="bf16";
   if(HealthCompatibilityError(config,health).empty()) return false;
+  StudioSettings saved;
+  saved.server=config;
+  for (bool fast : {false,true}) {
+    saved.server.inkling_tensor_prefill=fast;
+    const auto identity=GenerationIdentity(saved);
+    if(SavedServerSelection(identity,config).inkling_tensor_prefill!=fast) return false;
+  }
   ChatMessage reply{"assistant","answer  ","thinking",false,false,{}};
   auto payload=BuildChatPayload(config,{}, {reply},{});
   return payload.find("\"reasoning_content\":\"thinking\"")!=payload.npos &&

@@ -49,6 +49,7 @@ struct ServerConfig {
   int mtp_draft_tokens = 2;
   int vision_soft_token_budget = 280;
   bool mtp_adaptive = false;
+  bool inkling_tensor_prefill = false;
   bool greedy = false;
 };
 
@@ -77,6 +78,7 @@ struct HealthSnapshot {
   std::string decode_mode;
   std::string qualification_state;
   std::string kv_cache;
+  std::string prefill_backend;
   bool text_only = false;
   bool supports_mtp = false;
   bool supports_vision = false;

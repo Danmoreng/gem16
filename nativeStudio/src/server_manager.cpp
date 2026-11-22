@@ -80,6 +80,9 @@ std::string HealthCompatibilityError(const ServerConfig& config,
   switch (config.profile) {
     case ModelProfile::kInkling2MiniK3:
       expected_profile = "inkling2-mini-k3";
+      if (config.inkling_tensor_prefill ? health.prefill_backend != "tensor-k3" :
+          (!health.prefill_backend.empty() && health.prefill_backend != "strict"))
+        return "The live Inkling server uses a different prefill backend";
       if (!health.text_only || health.supports_vision || health.supports_mtp ||
           health.session_limit != 1 || health.qualification_state != "experimental" ||
           health.max_context_tokens != config.max_context_tokens ||
@@ -303,6 +306,7 @@ HealthSnapshot ServerManager::FetchHealth(const ServerConfig& config) const {
   snapshot.status = StringValue(Member(&root, "status"));
   snapshot.model_variant = StringValue(Member(&root, "model_variant"));
   snapshot.profile_id = StringValue(Member(&root, "profile_id"));
+  snapshot.prefill_backend = StringValue(Member(&root, "prefill_backend"));
   snapshot.kv_cache = StringValue(Member(&root, "kv_cache"));
   snapshot.decode_mode = StringValue(Member(&root, "decode_mode"));
   snapshot.qualification_state =
@@ -392,8 +396,10 @@ std::vector<std::string> BuildServerCommand(const ServerConfig& config) {
       "--port", std::to_string(config.port), "--max-context",
       std::to_string(config.max_context_tokens), "--max-sessions",
       std::to_string(config.max_sessions)};
-  if (config.profile == ModelProfile::kInkling2MiniK3)
+  if (config.profile == ModelProfile::kInkling2MiniK3) {
     result.insert(result.end(), {"--profile", "inkling2-mini-k3"});
+    if (config.inkling_tensor_prefill) result.push_back("--tensor-prefill");
+  }
   if (config.greedy) result.push_back("--greedy");
   if (IsVision26B(config.profile)) {
     result.insert(result.end(),

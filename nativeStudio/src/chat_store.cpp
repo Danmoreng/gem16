@@ -307,7 +307,7 @@ std::string ModelIdentity(const ServerConfig& s) {
                   {"components", J(std::move(components))}}));
 }
 std::string GenerationIdentity(const StudioSettings& s) {
-  return json::Stringify(J(J::Object{
+  J::Object identity{
       {"model", J(ModelIdentity(s.server))},
       {"model_name", J(s.server.model_name)},
       {"max_sessions", J(static_cast<std::int64_t>(s.server.max_sessions))},
@@ -319,7 +319,10 @@ std::string GenerationIdentity(const StudioSettings& s) {
       {"adaptive", J(s.server.mtp_adaptive)},
       {"system_prompt", J(s.generation.system_prompt)},
       {"reasoning_effort", J(s.generation.reasoning_effort)},
-      {"max_output_tokens", J(s.generation.max_output_tokens)}}));
+      {"max_output_tokens", J(s.generation.max_output_tokens)}};
+  if (s.server.profile == ModelProfile::kInkling2MiniK3 && s.server.inkling_tensor_prefill)
+    identity.emplace("tensor_prefill", J(true));
+  return json::Stringify(J(std::move(identity)));
 }
 GenerationConfig SavedGeneration(const std::string& metadata) {
   auto parsed = json::Parse(metadata);
