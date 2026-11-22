@@ -485,22 +485,31 @@ struct Session::Impl {
     auto history = reinterpret_cast<KvRow*>(cache + visit.cache_offset);
     write_kv<<<dim3(16, 2, rows), 64, 0, stream>>>(w->new_kv, f->k, f->v, nullptr, 0, sizeof(Frame) / 4);
     int max_count = std::min(visit.slots, position + rows);
-    int tiles = (max_count + 15 + prefill_value_span - 1) / prefill_value_span;
+    const int queries = full && max_count >= 4096 ? 32 : 16;
+    int tiles = (max_count + queries - 1 + prefill_value_span - 1) / prefill_value_span;
     // At long global visits, reserve enough queries per band to fill tensor tiles.
     // Process fewer query heads per launch while retaining all 24 in the result.
-    int head_rows = std::min(plan.prefill_score_bytes() / (max_count * sizeof(float)),
+    // Preserve the original local-ring tile boundaries and hence the partial-sum order.
+    const size_t budget_per_score = queries == 16 ? sizeof(float) : sizeof(BFloat);
+    int head_rows = std::min(plan.prefill_score_bytes() / (max_count * budget_per_score),
                              plan.prefill_partial_bytes() / (tiles * 128 * sizeof(float)));
     int heads = 24;
-    while (heads > 3 && head_rows / heads < 32) heads /= 2;
+    while (heads > 3 && head_rows / heads < 2 * queries) heads /= 2;
     int pitch = max_count * heads, band = head_rows / heads;
-    if (heads < 24 && band >= 16) band -= band % 16;
+    if (heads < 24 && band >= queries) band -= band % queries;
     for (int first = 0; first < rows;) {
       int take = std::min(rows - first, band);
       int count = std::min(position + first + 1, visit.slots);
       if (count < 1024) take = std::min(take, 1024 - count);
-      for (int h = 0; h < 24; h += heads)
-        launch_prompt_band(history, w->new_kv, visit.slots, position, first, take, pitch, tiles, f, l.rel_table, scores,
-                           attention_partials, stream, heads, h);
+      auto launch = [&]<int Q>() {
+        for (int h = 0; h < 24; h += heads)
+          launch_prompt_band<Q>(history, w->new_kv, visit.slots, position, first, take, pitch, tiles, f, l.rel_table,
+                                scores, attention_partials, stream, heads, h);
+      };
+      if (queries == 32)
+        launch.template operator()<32>();
+      else
+        launch.template operator()<16>();
       first += take;
     }
     // Commit only after every row has read the previous generation of the local ring.

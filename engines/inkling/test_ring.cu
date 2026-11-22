@@ -85,7 +85,7 @@ void check_prefill_bands() {
   queries.allocate(rows * sizeof(Frame));
   auto cache = reinterpret_cast<KvRow*>(state.data), fresh = cache + global;
   auto frames = reinterpret_cast<Frame*>(queries.data);
-  const int max_pitch = global * 24, max_tiles = (global + 15 + prefill_value_span - 1) / prefill_value_span;
+  const int max_pitch = global * 24, max_tiles = (global + 31 + prefill_value_span - 1) / prefill_value_span;
   scratch.allocate((band * max_pitch + band * max_tiles * 3072 + 2048) * sizeof(float) + 16 * 1024 * sizeof(BFloat));
   auto scores = reinterpret_cast<float*>(scratch.data), partials = scores + band * max_pitch;
   auto k = partials + band * max_tiles * 3072, v = k + 1024;
@@ -98,14 +98,20 @@ void check_prefill_bands() {
     setup<<<128, 128>>>(frames[r].q, frames[r].relative, profile, frames[r].sinks, frames[r].gate);
   std::vector<float> result(3072);
   for (int slots : {1024, global}) {
-    int tiles = (slots + 15 + prefill_value_span - 1) / prefill_value_span;
+    int queries = slots == 1024 ? 16 : 32;
+    int tiles = (slots + queries - 1 + prefill_value_span - 1) / prefill_value_span;
     for (int first = 0; first < rows;) {
       int take = std::min(band, rows - first), count = std::min(slots, base + first + 1);
       if (count < 1024) take = std::min(take, 1024 - count);
       int heads = slots == 1024 ? 3 : 12;
-      for (int h = 0; h < 24; h += heads)
-        launch_prompt_band(cache, fresh, slots, base, first, take, slots * heads, tiles, frames, profile, scores,
-                           partials, nullptr, heads, h);
+      for (int h = 0; h < 24; h += heads) {
+        if (queries == 16)
+          launch_prompt_band<16>(cache, fresh, slots, base, first, take, slots * heads, tiles, frames, profile, scores,
+                                 partials, nullptr, heads, h);
+        else
+          launch_prompt_band<32>(cache, fresh, slots, base, first, take, slots * heads, tiles, frames, profile, scores,
+                                 partials, nullptr, heads, h);
+      }
       first += take;
     }
     for (int r = 0; r < rows; ++r) {

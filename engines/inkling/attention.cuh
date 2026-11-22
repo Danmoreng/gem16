@@ -47,12 +47,13 @@ __global__ void attention_scores(const KvRow* cache, int slots, int pos, int cou
     if (!lane) scores[h * count + t] = bf(bf(bf(dot) * 0.08838834764831845f) + bf(bias));
   }
 }
-__device__ void softmax_row(float* scores, const float* sinks, int count) {
+template <class T>
+__device__ void softmax_row(T* scores, const float* sinks, int count) {
   __shared__ float reduce[256];
   __shared__ float peak, denominator;
-  float* s = scores + blockIdx.x * count;
+  T* s = scores + blockIdx.x * count;
   float top = sinks[blockIdx.x];
-  for (int i = threadIdx.x; i < count; i += blockDim.x) top = fmaxf(top, s[i]);
+  for (int i = threadIdx.x; i < count; i += blockDim.x) top = fmaxf(top, float(s[i]));
   reduce[threadIdx.x] = top;
   for (int n = blockDim.x / 2; n; n /= 2) {
     __syncthreads();
@@ -61,11 +62,12 @@ __device__ void softmax_row(float* scores, const float* sinks, int count) {
   if (threadIdx.x == 0) peak = reduce[0];
   __syncthreads();
   float sum = 0;
-  for (int i = threadIdx.x; i <= count; i += blockDim.x) sum += expf((i == count ? sinks[blockIdx.x] : s[i]) - peak);
+  for (int i = threadIdx.x; i <= count; i += blockDim.x)
+    sum += expf((i == count ? sinks[blockIdx.x] : float(s[i])) - peak);
   sum = block_sum(sum, reduce);
   if (!threadIdx.x) denominator = sum;
   __syncthreads();
-  for (int i = threadIdx.x; i < count; i += blockDim.x) s[i] = bf(expf(s[i] - peak) / denominator);
+  for (int i = threadIdx.x; i < count; i += blockDim.x) s[i] = bf(expf(float(s[i]) - peak) / denominator);
 }
 __global__ void attention_softmax(float* scores, const float* sinks, int count, const int* dynamic_pos = nullptr,
                                   int slots = 0) {
