@@ -65,13 +65,15 @@ int main(int argc, char** argv) try {
         "IDs on "
         "stdin");
   bool diagnostic = std::string_view(argv[1]) == "replay";
+  bool fill_final = argc == 7 && std::string_view(argv[6]) == "--fill-final";
   bool profile = argc == 7 && std::string_view(argv[6]) == "--profile";
-  if (diagnostic ? (argc != 5 && argc != 6) : (std::string_view(argv[1]) != "time" || (argc != 6 && !profile)))
+  if (diagnostic ? (argc != 5 && argc != 6)
+                 : (std::string_view(argv[1]) != "time" || (argc != 6 && !profile && !fill_final)))
     throw std::runtime_error("invalid benchmark mode or arguments");
   int capacity = positive(argv[3], 1048576);
   int outputs = diagnostic ? 1 : positive(argv[4], capacity);
   int repeats = diagnostic ? 1 : positive(argv[5], 1000);
-  auto ids = read_ids(capacity - outputs + 1);
+  auto ids = read_ids(capacity - outputs + (fill_final ? 0 : 1));
   Checkpoint model(argv[2]);
   Session session(model, capacity);
   if (diagnostic) {
@@ -94,10 +96,17 @@ int main(int argc, char** argv) try {
     }
     auto end = Clock::now();
     if (profile) check_cuda(cudaProfilerStop());
+    // A fixed-length fill measures generation through EOS. Consume the last
+    // emitted ID separately so all requested physical K/V positions are written.
+    if (fill_final) {
+      session.prefill(std::span(&generated.back(), 1));
+      session.next_id();
+    }
     size_t free, total;
     check_cuda(cudaMemGetInfo(&free, &total));
     std::cout.precision(10);
     std::cout << "{\"sample\":" << r << ",\"capacity\":" << capacity << ",\"prompt_tokens\":" << ids.size()
+              << ",\"filled_positions\":" << ids.size() + outputs - (fill_final ? 0 : 1)
               << ",\"output_tokens\":" << outputs << ",\"prefill_s\":" << seconds(start, prompt_end)
               << ",\"ttft_s\":" << seconds(start, first) << ",\"decode_s\":" << seconds(first, end)
               << ",\"free_ready_bytes\":" << session.startup_memory().free_when_ready << ",\"free_end_bytes\":" << free
