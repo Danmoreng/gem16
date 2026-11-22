@@ -79,7 +79,7 @@ void WriteTokenIds(std::span<const std::uint32_t> token_ids) {
 
 void PrintUsage() {
 #ifdef GEM16_ENABLE_INKLING
-  std::cout << "Experimental Inkling text: gem16-chat --profile inkling2-mini-k3 --model PATH [--max-context N] [--greedy]\n";
+  std::cout << "Experimental Inkling text: gem16-chat --profile inkling2-mini-k3 --model PATH [--max-context N] [--greedy] [--tensor-prefill]\n";
 #endif
   std::cout
       << "Usage:\n"

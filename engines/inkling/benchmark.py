@@ -24,7 +24,9 @@ def measure(args):
         sampler.start()
         try:
             run = subprocess.run([binary, "time", args.checkpoint, str(args.capacity), str(args.output),
-                                  str(args.repeats), *(["--fill-final"] if args.fill_final else [])],
+                                  str(args.repeats), *(["--fill-final"] if args.fill_final else []),
+                                  *(["--tensor-prefill"] if args.tensor_prefill else []),
+                                  *(["--progress"] if args.progress else [])],
                                  executable=f"/proc/self/fd/{fd}", pass_fds=(fd,),
                                  input=ids, stdout=subprocess.PIPE, check=True)
         finally:
@@ -45,6 +47,8 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, default=Path("build/inkling-native/inkling-bench"))
     parser.add_argument("--capacity", type=int, default=65536)
     parser.add_argument("--output", type=int, default=8)
+    parser.add_argument("--tensor-prefill", action="store_true", help="K3 contraction in the rotated FP16 basis")
+    parser.add_argument("--progress", action="store_true", help="report synchronized microbatch progress on stderr")
     parser.add_argument("--fill-final", action="store_true", help="consume the final output ID after timed generation")
     parser.add_argument("--repeats", type=int, default=3)
     print(json.dumps(measure(parser.parse_args()), indent=2, allow_nan=False))

@@ -50,13 +50,16 @@ int main(int argc, char** argv) try {
     if (!line.empty() || !std::cin.eof()) throw std::runtime_error("incomplete JSON line");
     return 0;
   }
+  bool tensor = argc > 3 && std::string_view(argv[argc - 1]) == "--tensor-prefill";
+  if (tensor) --argc;
+  auto backend = tensor ? inkling::PrefillBackend::tensor_k3 : inkling::PrefillBackend::strict;
   if (argc < 4)
     throw std::runtime_error(
         "usage: inkling-run inspect|load CHECKPOINT CAPACITY\n"
         "       inkling-run generate CHECKPOINT CAPACITY NEW_TOKENS ID [ID ...]");
   std::string_view mode = argv[1];
   int capacity = integer(argv[3]);
-  inkling::Plan plan(capacity);
+  inkling::Plan plan(capacity, backend);
   std::vector<int> ids;
   int steps = 0;
   if (mode == "generate") {
@@ -85,7 +88,7 @@ int main(int argc, char** argv) try {
     throw std::runtime_error("invalid mode or arguments");
   inkling::Checkpoint model(argv[2]);
   if (mode == "generate") {
-    inkling::Session session(model, capacity);
+    inkling::Session session(model, capacity, false, backend);
     session.prefill(ids);
     for (int i = 0; i < steps; ++i) {
       int id = session.next_id();
@@ -100,7 +103,7 @@ int main(int argc, char** argv) try {
             << " conv_bytes=" << plan.conv_bytes << " bank_bytes=" << plan.bank_bytes
             << " workspace_bytes=" << plan.work_bytes << " desktop_reserve_bytes=" << plan.desktop_reserve << '\n';
   if (mode == "load") {
-    inkling::Session session(model, capacity);
+    inkling::Session session(model, capacity, false, backend);
     auto memory = session.startup_memory();
     std::cout << "free_before=" << memory.free_before_weights << " free_after_weights=" << memory.free_after_weights
               << " free_after_state=" << memory.free_after_state << " free_when_ready=" << memory.free_when_ready

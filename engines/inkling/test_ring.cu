@@ -1,6 +1,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <mma.h>
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +14,10 @@
 namespace {
 using namespace inkling;
 #include "attention.cuh"
+struct Frame {
+  float q[3072], relative[384], sinks[24], gate[3072], attended[3072];
+};
+#include "prefill_attention.cuh"
 
 constexpr int capacity = 1031;
 __host__ __device__ int value(int pos, int i) {
@@ -39,15 +44,9 @@ __global__ void setup(float* q, float* r, BFloat* profile, float* sink, float* g
   if (i < 24) sink[i] = .75f;
 }
 float rounded(float x) { return float(__float2bfloat16_rn(x)); }
-void check(const KvRow* rows, int slots, int pos, const float* q, const float* r, BFloat* profile, const float* sink,
-           const float* gate, float* scores, float* y) {
+void compare_output(const std::vector<float>& result, int slots, int pos) {
   int count = std::min(pos + 1, slots);
-  attention_scores<<<dim3((count + 7) / 8, 24), 256>>>(rows, slots, pos, count, q, r, profile, scores);
-  const int softmax_threads = count < 1024 ? 32 : 256;
-  attention_softmax<<<24, softmax_threads>>>(scores, sink, count);
-  attention_values<<<24, 128>>>(rows, slots, pos, count, scores, gate, y);
-  std::vector<float> result(3072), prob(count);
-  check_cuda(cudaMemcpy(result.data(), y, 3072 * 4, cudaMemcpyDeviceToHost));
+  std::vector<float> prob(count);
   for (int h = 0; h < 24; ++h) {
     double denominator = std::exp(.75);
     int start = pos - count + 1;
@@ -66,6 +65,53 @@ void check(const KvRow* rows, int slots, int pos, const float* q, const float* r
         throw std::runtime_error("attention disagrees with chronological CPU history");
     }
   }
+}
+void check(const KvRow* rows, int slots, int pos, const float* q, const float* r, BFloat* profile, const float* sink,
+           const float* gate, float* scores, float* y) {
+  int count = std::min(pos + 1, slots);
+  attention_scores<<<dim3((count + 7) / 8, 24), 256>>>(rows, slots, pos, count, q, r, profile, scores);
+  const int softmax_threads = count < 1024 ? 32 : 256;
+  attention_softmax<<<24, softmax_threads>>>(scores, sink, count);
+  attention_values<<<24, 128>>>(rows, slots, pos, count, scores, gate, y);
+  std::vector<float> result(3072);
+  check_cuda(cudaMemcpy(result.data(), y, 3072 * 4, cudaMemcpyDeviceToHost));
+  compare_output(result, slots, pos);
+}
+// Stage a chunk across both the local wrap and the global relative-bias cutoff.
+void check_prefill_bands() {
+  constexpr int rows = 23, base = 1021, global = base + rows, band = 17;
+  DeviceBuffer state, queries, scratch;
+  state.allocate((global + rows) * sizeof(KvRow));
+  queries.allocate(rows * sizeof(Frame));
+  auto cache = reinterpret_cast<KvRow*>(state.data), fresh = cache + global;
+  auto frames = reinterpret_cast<Frame*>(queries.data);
+  const int max_pitch = global * 24, max_tiles = (global + 15 + prefill_value_span - 1) / prefill_value_span;
+  scratch.allocate((band * max_pitch + band * max_tiles * 3072 + 2048) * sizeof(float) + 16 * 1024 * sizeof(BFloat));
+  auto scores = reinterpret_cast<float*>(scratch.data), partials = scores + band * max_pitch;
+  auto k = partials + band * max_tiles * 3072, v = k + 1024;
+  auto profile = reinterpret_cast<BFloat*>(v + 1024);
+  for (int t = 0; t < global; ++t) {
+    input<<<8, 128>>>(t, k, v);
+    write_kv<<<dim3(16, 2), 64>>>(t < base ? cache + t : fresh + t - base, k, v);
+  }
+  for (int r = 0; r < rows; ++r)
+    setup<<<128, 128>>>(frames[r].q, frames[r].relative, profile, frames[r].sinks, frames[r].gate);
+  std::vector<float> result(3072);
+  for (int slots : {1024, global}) {
+    int pitch = slots * 24, tiles = (slots + 15 + prefill_value_span - 1) / prefill_value_span;
+    for (int first = 0; first < rows;) {
+      int take = std::min(band, rows - first), count = std::min(slots, base + first + 1);
+      if (count < 1024) take = std::min(take, 1024 - count);
+      launch_prompt_band(cache, fresh, slots, base, first, take, pitch, tiles, frames, profile, scores, partials,
+                         nullptr);
+      first += take;
+    }
+    for (int r = 0; r < rows; ++r) {
+      check_cuda(cudaMemcpy(result.data(), frames[r].attended, result.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      compare_output(result, slots, base + r);
+    }
+  }
+  std::cout << "tensor prefill matches chronological CPU at every row across the local wrap and relative cutoff\n";
 }
 // Populate a legal INT8 cache with distinct per-head groups. Long tests
 // examine the global path, where physical and chronological slots coincide.
@@ -162,6 +208,7 @@ int main() try {
       check(global, capacity, pos, q, r, profile, sink, gate, scores, y);
     }
   }
+  check_prefill_bands();
   check_long();
   std::cout << "INT8 local/global outputs match independent chronological history at 0, 1023, 1024, 1030\n";
   return 0;

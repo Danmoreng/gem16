@@ -124,10 +124,13 @@ Checkpoint::Checkpoint(const std::filesystem::path& path) {
   }
   require(shards.size()==25 && tensors.size()==1016,"invalid v1 inventory");
 }
-Plan::Plan(int capacity) : capacity(capacity) {
+Plan::Plan(int capacity, PrefillBackend backend)
+    : capacity(capacity),
+      chunk_rows(std::min(capacity, backend == PrefillBackend::strict ? strict_prefill_rows : prefill_rows)),
+      backend(backend) {
   require(capacity > 0 && capacity <= 1048576, "capacity outside 1..1048576");
-  bank_bytes = std::min(capacity, prefill_rows) * bank_per_row;
-  work_bytes = std::max(size_t(16)<<20, (size_t(8)<<20) + size_t(capacity)*24*sizeof(float)) + prefill_frame_bytes(capacity) + attention_partial_bytes();
+  bank_bytes = chunk_rows * bank_per_row;
+  work_bytes = (size_t(8)<<20) + prefill_score_bytes() + prefill_frame_bytes(chunk_rows) + prefill_partial_bytes();
   for (int i=0;i<48;++i) {
     int layer = i<6 ? i : i<42 ? 6+(i-6)%12 : i-24;
     int slots = layer%6==5 ? capacity : std::min(capacity,1024);

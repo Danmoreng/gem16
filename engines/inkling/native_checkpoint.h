@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -32,11 +33,14 @@ struct Visit {
   int layer, slots;
   size_t cache_offset;
 };
-constexpr int prefill_rows = 64;
+enum class PrefillBackend { strict, tensor_k3 };
+constexpr int prefill_rows = 1024;
+constexpr int strict_prefill_rows = 64;
 size_t prefill_frame_bytes(int capacity);
 struct Plan {
-  explicit Plan(int capacity);
-  int capacity;
+  explicit Plan(int capacity, PrefillBackend backend = PrefillBackend::strict);
+  int capacity, chunk_rows;
+  PrefillBackend backend;
   std::array<Visit,48> visits;
   size_t cache_bytes = 0;
   // Three historical inputs for each of K, V and both post-sublayer convolutions.
@@ -44,6 +48,13 @@ struct Plan {
   static constexpr size_t bank_per_row = 8 * 2304 * sizeof(float);
   size_t bank_bytes;
   size_t attention_partial_bytes() const { return ((size_t(capacity) + 127) / 128) * 3072 * sizeof(float); }
+  size_t prefill_score_bytes() const {
+    size_t row = size_t(capacity) * 24 * sizeof(float);
+    return backend == PrefillBackend::strict ? row : std::max(size_t(32)<<20, row);
+  }
+  size_t prefill_partial_bytes() const {
+    return backend == PrefillBackend::strict ? attention_partial_bytes() : std::max(size_t(32)<<20, attention_partial_bytes());
+  }
   size_t work_bytes;
   static constexpr size_t desktop_reserve = 768 << 20;
   size_t state_bytes() const { return cache_bytes + conv_bytes + bank_bytes + work_bytes; }

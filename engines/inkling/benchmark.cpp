@@ -42,16 +42,29 @@ double seconds(Clock::time_point start, Clock::time_point end) {
 }
 
 // Diagnostic only. Stream every teacher-forced position for an independent comparison.
-void replay(Session& session, std::span<const int> ids, const char* path, size_t chunk) {
+void replay(Session& session, std::span<const int> ids, const char* path, size_t chunk, bool all) {
   std::ofstream file(path, std::ios::binary);
   file.exceptions(std::ios::failbit | std::ios::badbit);
   std::vector<float> row(vocabulary);
+  struct Output {
+    std::vector<float>& row;
+    std::ofstream& file;
+  } output{row, file};
+  auto observe = [](void* data, const float* logits, cudaStream_t stream) {
+    auto& [row, file] = *static_cast<Output*>(data);
+    check_cuda(cudaMemcpyAsync(row.data(), logits, row.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    check_cuda(cudaStreamSynchronize(stream));
+    file.write(reinterpret_cast<const char*>(row.data()), row.size() * sizeof(float));
+  };
   while (!ids.empty()) {
     size_t take = std::min(chunk, ids.size());
-    session.prefill(ids.first(take));
+    if (all)
+      session.replay(ids.first(take), observe, &output);
+    else {
+      session.prefill(ids.first(take));
+      observe(&output, session.logits(), nullptr);
+    }
     ids = ids.subspan(take);
-    check_cuda(cudaMemcpy(row.data(), session.logits(), row.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    file.write(reinterpret_cast<const char*>(row.data()), row.size() * sizeof(float));
   }
   file.close();
 }
@@ -61,23 +74,39 @@ int main(int argc, char** argv) try {
   using namespace inkling;
   if (argc < 5)
     throw std::runtime_error(
-        "inkling-bench time MODEL CAPACITY OUTPUT REPEATS [--profile] or replay MODEL CAPACITY LOGITS [CHUNK]; prompt "
-        "IDs on "
-        "stdin");
-  bool diagnostic = std::string_view(argv[1]) == "replay";
-  bool fill_final = argc == 7 && std::string_view(argv[6]) == "--fill-final";
-  bool profile = argc == 7 && std::string_view(argv[6]) == "--profile";
-  if (diagnostic ? (argc != 5 && argc != 6)
-                 : (std::string_view(argv[1]) != "time" || (argc != 6 && !profile && !fill_final)))
-    throw std::runtime_error("invalid benchmark mode or arguments");
+        "usage: inkling-bench time MODEL CAPACITY OUTPUT REPEATS [--tensor-prefill] [--profile] [--progress] [--fill-final]\n"
+        "       inkling-bench replay|replay-all MODEL CAPACITY LOGITS [CHUNK] [--tensor-prefill]; prompt IDs on stdin");
+  const std::string_view mode = argv[1];
+  bool all = mode == "replay-all", diagnostic = all || mode == "replay";
+  bool fill_final = false, profile = false, progress = false, tensor = false;
+  if (!diagnostic && (mode != "time" || argc < 6)) throw std::invalid_argument("invalid benchmark mode");
+  size_t chunk = 1;
+  int opt = diagnostic ? 5 : 6;
+  if (diagnostic && argc > 5 && !std::string_view(argv[5]).starts_with("--")) {
+    chunk = positive(argv[5], 1048576);
+    ++opt;
+  }
+  for (; opt < argc; ++opt) {
+    std::string_view flag = argv[opt];
+    if (flag == "--tensor-prefill")
+      tensor = true;
+    else if (!diagnostic && flag == "--progress")
+      progress = true;
+    else if (!diagnostic && flag == "--fill-final")
+      fill_final = true;
+    else if (!diagnostic && flag == "--profile")
+      profile = true;
+    else
+      throw std::invalid_argument("unknown benchmark flag");
+  }
   int capacity = positive(argv[3], 1048576);
   int outputs = diagnostic ? 1 : positive(argv[4], capacity);
   int repeats = diagnostic ? 1 : positive(argv[5], 1000);
   auto ids = read_ids(capacity - outputs + (fill_final ? 0 : 1));
   Checkpoint model(argv[2]);
-  Session session(model, capacity);
+  Session session(model, capacity, false, tensor ? PrefillBackend::tensor_k3 : PrefillBackend::strict);
   if (diagnostic) {
-    replay(session, ids, argv[4], argc == 6 ? positive(argv[5], capacity) : 1);
+    replay(session, ids, argv[4], chunk, all);
     return 0;
   }
   std::vector<int> generated(outputs);
@@ -85,7 +114,8 @@ int main(int argc, char** argv) try {
     session.reset();
     if (profile) check_cuda(cudaProfilerStart());
     auto start = Clock::now();
-    session.prefill(ids);
+    auto report = [](const void*, int position) { std::cerr << "prefill_completed=" << position << '\n'; };
+    session.prefill_interruptible(ids, nullptr, nullptr, progress ? +report : nullptr);
     check_cuda(cudaDeviceSynchronize());
     auto prompt_end = Clock::now();
     generated[0] = session.next_id();
@@ -93,6 +123,7 @@ int main(int argc, char** argv) try {
     for (int n = 1; n < outputs; ++n) {
       session.prefill(std::span(&generated[n - 1], 1));
       generated[n] = session.next_id();
+      if (progress && (n + 1) % 128 == 0) std::cerr << "generated=" << n + 1 << '\n';
     }
     auto end = Clock::now();
     if (profile) check_cuda(cudaProfilerStop());
@@ -106,6 +137,8 @@ int main(int argc, char** argv) try {
     check_cuda(cudaMemGetInfo(&free, &total));
     std::cout.precision(10);
     std::cout << "{\"sample\":" << r << ",\"capacity\":" << capacity << ",\"prompt_tokens\":" << ids.size()
+              << ",\"prefill_backend\":\"" << (tensor ? "tensor-k3" : "strict")
+              << "\",\"progress_sync\":" << (progress ? "true" : "false")
               << ",\"filled_positions\":" << ids.size() + outputs - (fill_final ? 0 : 1)
               << ",\"output_tokens\":" << outputs << ",\"prefill_s\":" << seconds(start, prompt_end)
               << ",\"ttft_s\":" << seconds(start, first) << ",\"decode_s\":" << seconds(first, end)

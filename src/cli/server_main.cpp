@@ -127,7 +127,7 @@ struct Options {
 
 void PrintUsage() {
 #ifdef GEM16_ENABLE_INKLING
-  std::cout << "Experimental Inkling text: gem16-server --profile inkling2-mini-k3 --model PATH [--max-context N] [--greedy]\n";
+  std::cout << "Experimental Inkling text: gem16-server --profile inkling2-mini-k3 --model PATH [--max-context N] [--greedy] [--tensor-prefill]\n";
 #endif
   std::cout
       << "Usage: gem16-server --model <checkpoint> [options]\n"

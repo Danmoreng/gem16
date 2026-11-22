@@ -48,6 +48,8 @@ def parts(tok, ids):
 def test(args):
     root, bins = args.checkpoint, args.bin_dir
     profile = ["--profile", "inkling2-mini-k3", "--model", str(root), "--max-context", "768"]
+    if args.tensor_prefill:
+        profile.append("--tensor-prefill")
     prompt = "Reply with just the result of 2 + 2."
     cli = [bins/"gem16-chat", *profile, "--message", prompt, "--reasoning-effort", "none", "--json"]
     ids = json.loads(subprocess.check_output([*cli, "--render-only"]))["prompt_token_ids"]
@@ -56,7 +58,8 @@ def test(args):
                              "<|message_user|><|content_text|>" + prompt + "<|end_message|>",
                              add_special_tokens=False).ids
     limit = 384
-    generated = subprocess.check_output([args.runner, "generate", root, "768", str(limit), "-"],
+    generated = subprocess.check_output([args.runner, "generate", root, "768", str(limit), "-",
+                                         *(["--tensor-prefill"] if args.tensor_prefill else [])],
                                         text=True, input=" ".join(map(str, ids)))
     expected_ids = [int(line) for line in generated.splitlines()]
     assert expected_ids[-1] == 200006, "short chat did not reach native EOS"
@@ -74,6 +77,7 @@ def test(args):
         while True:
             try:
                 health = read_json(port, "/health")
+                assert health["prefill_backend"] == ("tensor-k3" if args.tensor_prefill else "strict")
                 break
             except OSError:
                 if server.poll() is not None or time.monotonic() > deadline:
@@ -157,4 +161,5 @@ if __name__ == "__main__":
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("--bin-dir", type=Path, default=Path("build/Linux/blackwell-release/bin"))
     parser.add_argument("--runner", type=Path, default=Path("build/inkling-native/inkling-run"))
+    parser.add_argument("--tensor-prefill", action="store_true")
     test(parser.parse_args())

@@ -29,19 +29,21 @@ struct Routed {
   K3 gate, down;
 };
 struct RoutedWork {
+  alignas(16) uint16_t rotated[8 * 2304];
   int ids[8];
   float scores[128], weights[8], peaks[8];
   float input[8 * 2304], gate_up[8 * 2304], activated[8 * 1152], down[8 * 2304];
 };
+constexpr int expert_group_width = 32;
 struct ExpertRoutes {
   int pairs[128][prefill_rows];  // Each token selects an expert at most once.
-  int first[128 + prefill_rows * 8 / 4], count[128 + prefill_rows * 8 / 4];
-  int expert[128 + prefill_rows * 8 / 4], groups;
+  int first[128 + prefill_rows * 8 / expert_group_width], count[128 + prefill_rows * 8 / expert_group_width];
+  int expert[128 + prefill_rows * 8 / expert_group_width], groups;
 };
 void initialize_operators();
 void project(Matrix matrix, const float* x, float* y, bool round_output = true, int rows = 1, size_t stride = 0,
-             cudaStream_t stream = 0);
+             cudaStream_t stream = 0, bool tensor = false);
 void routed(const Routed&, const float* x, RoutedWork*, float* y);
 void routed_batch(const Routed&, const float* x, RoutedWork*, float* y, int rows, size_t stride, ExpertRoutes*,
-                  cudaStream_t stream = 0);
+                  cudaStream_t stream = 0, bool tensor = false);
 }  // namespace inkling

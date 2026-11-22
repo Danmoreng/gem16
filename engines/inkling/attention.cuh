@@ -8,7 +8,10 @@ struct KvRow {
 static_assert(sizeof(KvRow) == 2112);
 
 __global__ void write_kv(KvRow* row, const float* key, const float* value, const int* dynamic_pos = nullptr,
-                         int slots = 0) {
+                         int slots = 0, size_t stride = 0) {
+  row += blockIdx.z;
+  key += blockIdx.z * stride;
+  value += blockIdx.z * stride;
   if (dynamic_pos) row += *dynamic_pos % slots;
   int g = blockIdx.x, kind = blockIdx.y, lane = threadIdx.x;
   float x = (kind ? value : key)[g * 64 + lane];
@@ -44,9 +47,7 @@ __global__ void attention_scores(const KvRow* cache, int slots, int pos, int cou
     if (!lane) scores[h * count + t] = bf(bf(bf(dot) * 0.08838834764831845f) + bf(bias));
   }
 }
-__global__ void attention_softmax(float* scores, const float* sinks, int count, const int* dynamic_pos = nullptr,
-                                  int slots = 0) {
-  if (dynamic_pos) count = min(*dynamic_pos + 1, slots);
+__device__ void softmax_row(float* scores, const float* sinks, int count) {
   __shared__ float reduce[256];
   __shared__ float peak, denominator;
   float* s = scores + blockIdx.x * count;
@@ -65,6 +66,11 @@ __global__ void attention_softmax(float* scores, const float* sinks, int count, 
   if (!threadIdx.x) denominator = sum;
   __syncthreads();
   for (int i = threadIdx.x; i < count; i += blockDim.x) s[i] = bf(expf(s[i] - peak) / denominator);
+}
+__global__ void attention_softmax(float* scores, const float* sinks, int count, const int* dynamic_pos = nullptr,
+                                  int slots = 0) {
+  if (dynamic_pos) count = min(*dynamic_pos + 1, slots);
+  softmax_row(scores, sinks, count);
 }
 __global__ void attention_values(const KvRow* cache, int slots, int pos, int count, const float* scores,
                                  const float* gate, float* out, const int* dynamic_pos = nullptr) {
