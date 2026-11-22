@@ -518,9 +518,11 @@ struct Session::Impl {
       int count = std::min(position + first + 1, visit.slots);
       if (count < 1024) take = std::min(take, 1024 - count);
       auto launch = [&]<int Q>() {
+        if constexpr (Q == 32)
+          pack_prompt_queries<<<dim3((take + 15) / 16, 24), 256, 0, stream>>>(f + first, take, packed_activations);
         for (int h = 0; h < 24; h += heads)
           launch_prompt_band<Q>(history, w->new_kv, visit.slots, position, first, take, pitch, tiles, f, l.rel_table,
-                                scores, attention_partials, stream, heads, h);
+                                scores, attention_partials, stream, heads, h, packed_activations);
       };
       if (queries == 32)
         launch.template operator()<32>();

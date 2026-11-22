@@ -86,6 +86,9 @@ void check_prefill_bands() {
   queries.allocate(rows * sizeof(Frame));
   auto cache = reinterpret_cast<KvRow*>(state.data), fresh = cache + global;
   auto frames = reinterpret_cast<Frame*>(queries.data);
+  DeviceBuffer packed_query;
+  packed_query.allocate(((band + 15) / 16) * 16 * 24 * 128 * sizeof(BFloat));
+  auto packed = reinterpret_cast<uint4*>(packed_query.data);
   const int max_pitch = global * 24, max_tiles = (global + 31 + prefill_value_span - 1) / prefill_value_span;
   scratch.allocate((band * max_pitch + band * max_tiles * 3072 + 2048) * sizeof(float) + 16 * 1024 * sizeof(BFloat));
   auto scores = reinterpret_cast<float*>(scratch.data), partials = scores + band * max_pitch;
@@ -105,13 +108,14 @@ void check_prefill_bands() {
       int take = std::min(band, rows - first), count = std::min(slots, base + first + 1);
       if (count < 1024) take = std::min(take, 1024 - count);
       int heads = slots == 1024 ? 3 : 12;
+      if (queries == 32) pack_prompt_queries<<<dim3((take + 15) / 16, 24), 256>>>(frames + first, take, packed);
       for (int h = 0; h < 24; h += heads) {
         if (queries == 16)
           launch_prompt_band<16>(cache, fresh, slots, base, first, take, slots * heads, tiles, frames, profile, scores,
-                                 partials, nullptr, heads, h);
+                                 partials, nullptr, heads, h, packed);
         else
           launch_prompt_band<32>(cache, fresh, slots, base, first, take, slots * heads, tiles, frames, profile, scores,
-                                 partials, nullptr, heads, h);
+                                 partials, nullptr, heads, h, packed);
       }
       first += take;
     }
