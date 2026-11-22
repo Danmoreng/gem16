@@ -21,6 +21,7 @@ struct Shard {
   std::unique_ptr<std::byte[]> data;
   size_t size, destination, payload_offset = 0;
 };
+std::string verified_tokenizer(const std::filesystem::path& directory);
 struct Checkpoint {
   explicit Checkpoint(const std::filesystem::path& directory);
   std::vector<Shard> shards;

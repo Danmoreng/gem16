@@ -98,6 +98,15 @@ void index_shard(Checkpoint& model, Shard shard, const std::string& prefix) {
   model.shards.push_back(std::move(shard));
 }
 }
+std::string verified_tokenizer(const std::filesystem::path& path) {
+  Fd root{open(path.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)};
+  require(root.fd>=0, "cannot open checkpoint directory");
+  auto raw = snapshot(root.fd,"checkpoint.json",5931,manifest_hash);
+  auto manifest = parse(raw.data.get(),raw.size);
+  const auto& meta = manifest.as_object().at("files").as_object().at("tokenizer.json").as_object();
+  auto data = snapshot(root.fd,"tokenizer.json",meta.at("size").as_integer(),meta.at("sha256").as_string());
+  return {reinterpret_cast<const char*>(data.data.get()),data.size};
+}
 Checkpoint::Checkpoint(const std::filesystem::path& path) {
   Fd root{open(path.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)};
   require(root.fd>=0, "cannot open checkpoint directory");

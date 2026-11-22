@@ -4,6 +4,8 @@
 #include <string_view>
 
 #include "session.h"
+#include "tokenizer.h"
+#include "util/json.h"
 
 namespace {
 int integer(std::string_view text) {
@@ -14,6 +16,40 @@ int integer(std::string_view text) {
 }
 }  // namespace
 int main(int argc, char** argv) try {
+  if (argc == 3 && std::string_view(argv[1]) == "tokenize") {
+    // Bounded JSON-lines diagnostic for comparison with the pinned HF tokenizer.
+    inkling::Tokenizer tokenizer(argv[2]);
+    std::string line;
+    for (char ch; std::cin.get(ch);) {
+      if (ch != '\n') {
+        if (line.size() >= (16u << 20)) throw std::runtime_error("input line too long");
+        line.push_back(ch);
+        continue;
+      }
+      auto input = gem16::json::Parse(line);
+      if (!input.ok()) throw std::runtime_error("invalid JSON line");
+      auto& data = input.value();
+      std::vector<int> ids;
+      if (data.is_string())
+        ids = tokenizer.encode(data.as_string());
+      else {
+        std::vector<inkling::Message> messages;
+        for (auto& m : data.as_object().at("messages").as_array()) {
+          auto reasoning = m.find("reasoning_content");
+          messages.push_back({m.as_object().at("role").as_string(), m.as_object().at("content").as_string(),
+                              reasoning ? reasoning->as_string() : ""});
+        }
+        auto effort = data.find("reasoning_effort");
+        ids = tokenizer.chat(messages, effort ? effort->as_string() : "high");
+      }
+      std::cout << '[';
+      for (size_t i = 0; i < ids.size(); ++i) std::cout << (i ? "," : "") << ids[i];
+      std::cout << "]\n";
+      line.clear();
+    }
+    if (!line.empty() || !std::cin.eof()) throw std::runtime_error("incomplete JSON line");
+    return 0;
+  }
   if (argc < 4)
     throw std::runtime_error(
         "usage: inkling-run inspect|load CHECKPOINT CAPACITY\n"

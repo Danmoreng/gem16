@@ -22,3 +22,8 @@ enable_testing()
 add_test(NAME inkling-int8-ring COMMAND inkling-test-ring)
 add_executable(inkling-bench benchmark.cpp)
 target_link_libraries(inkling-bench PRIVATE inkling)
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(PCRE2 REQUIRED IMPORTED_TARGET libpcre2-8)
+target_sources(inkling PRIVATE tokenizer.cpp)
+target_link_libraries(inkling PRIVATE PkgConfig::PCRE2)
