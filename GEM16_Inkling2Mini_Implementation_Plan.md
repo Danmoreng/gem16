@@ -10,7 +10,7 @@
 
 **Primary deployment goal:** useful local coding inference on one NVIDIA GPU with approximately 16 GiB of VRAM, initially batch size 1.
 
-**Document status:** engineering plan with a local offline quantization experiment. The 22 November section records the implementation and measurements completed after the initial review.
+**Document status:** engineering plan with a calibrated K3 text checkpoint and an experimental native SM120 runner. The 22 November section records the implementation and measurements completed after the initial review.
 
 This document consolidates the model configuration and checkpoint metadata, the Hugging Face launch article, the relevant SGLang implementation, both supplied llama.cpp pull requests, and the current structure of GEM 16. Existing behavior is distinguished from proposed implementation. File names and APIs introduced below are proposals unless explicitly identified as existing.
 
@@ -23,6 +23,47 @@ Use the completed K3/FP8 text artifact and its compact Python replay as the nume
 3. **Run native prefill and stateful decode through all 48 visits.** Implement prelude, three core passes, coda, residual snapshot restore, message banks, relative-position attention, sinks and short convolutions. Start with explicit INT8 K and V, recording the scale convention. The 40 local visits use 1,024-position rings and the eight global visits retain full history. Compare against a reference using the same cache encoding, then measure the cache approximation against the stateless compact replay. Exercise token-by-token, whole and chunked prefill, pass boundaries, ring wrap and reset. Acceptance requires multi-token CLI generation and bounded recurring allocations.
 4. **Make the qualified text workflow usable in GEM 16.** Connect the native session to explicit model selection in the CLI, server and Studio. Verify tokenizer IDs, chat template, the 200,058 valid output logits, sampling, EOS, streaming, cancellation and request isolation. Establish the single-slot functional baseline by actually filling 64,512 prompt positions and generating 1,024 tokens. Record peak VRAM, remaining desktop headroom, retrieval and a coding task. Run existing profile regressions at shared integration boundaries.
 5. **Optimize measured bottlenecks and qualify longer contexts.** Freeze input IDs, output length, cache format and timing boundaries. Measure prefill throughput, time to first token, decode throughput and peak VRAM separately. Profile K3 decode, grouped expert prefill, FP8 projections and attention. Test fusion, memory layout or CUDA graphs where the profile justifies them. Accept a change after numerical checks and an end-to-end improvement against its measured parent. With the same artifact, qualify 131,072, then 200,000 and higher positions as memory and quality allow. Compare FP8 K/V with INT8 K/V as an explicitly selected profile. Report the largest physically filled and quality-passing capacities separately.
+
+### Native runner for steps 1–3
+
+Steps 1–3 are implemented through `2fc9a93`. Step 4 owns product integration and the first physically filled 64K run.
+
+The standalone `inkling-run` target executes the calibrated checkpoint on SM120. All 24 physical layers reside on the GPU and serve the 48 visits. Each selected expert reads Mul1 K3 tiles directly. The large non-expert matrices use the artifact's row-scaled FP8 representation. Residual banks, controllers, norms and activation rounding follow their respective checkpoint contracts. The runtime accepts token IDs and supports single-slot greedy generation. The raw-text wrapper verifies the tokenizer digest and passes IDs to the same binary.
+
+From the repository root, build the runner and generate a short continuation using the local tokenizer environment.
+
+```sh
+cmake -S engines/inkling -B build/inkling-native -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/inkling-native
+compact=models/checkpoints/inkling-2-mini-k3-fp8-v1
+build/inkling-native/inkling-run load "$compact" 65536
+PYTHONPATH=third_party/cache/inkling-reference/deps:third_party/cache/inkling-reference/site \
+  third_party/cache/unsloth-nvfp4-env/bin/python engines/inkling/run_text.py \
+  "$compact" "The capital of France is" --capacity 65536 --new-tokens 8
+```
+
+The 40 local visits each have a 1,024-position ring at full capacity. Eight global visits each retain their entire history. One visit-position takes 2,112 bytes for K and V together, including one FP16 scale for each 64 signed INT8 values. At 65,536 positions the GPU reserves 1,193,803,776 bytes for K/V and 10,872,322,464 bytes for weights. The runner preallocates its convolution histories, residual banks, attention scratch and cuBLAS workspace before exposing a session. Prefill currently processes tokens sequentially and skips the vocabulary projection on intermediate tokens of a chunk. Capacity counts consumed token positions, including generated IDs fed back into the session. On the RTX 5080 Laptop, the initialized 65,536-position session reported 3.99 GiB free after its warm-up dispatch. [Measured startup memory](benchmarks/results/inkling2-mini-k3/native-session-oracle-v1/native-load-64k.log)
+
+For physical layers 6 and 20, the native block selected the same eight experts as the compact reference. The FP8 query projection, gate/up outputs, activated inputs, per-expert down outputs and combined block output matched exactly in both fixtures. The maximum absolute routing-weight difference was below 2.4e−7. [Operator comparison](benchmarks/results/inkling2-mini-k3/native-session-oracle-v1/native-operators.log)
+
+The independent compact reference uses the Transformers reference causal convolutions and captures all 48 visit outputs and 200,058 logits at eight teacher-forced positions. Native and incremental INT8 reference agree on all eight greedy IDs. At the first six positions every visit output agrees exactly. Final-logit relative L2 at the last two positions is 0.03872 and 0.04060. In the same whole-prompt reference, encoding K/V changes the logits by a relative L2 of 0.04477 against the stateless baseline. The incremental INT8 reference has relative L2 of 0.03988 against that baseline. Each of the three reference runs selects the same eight IDs. The separate held-out conversion comparison below measures the effect of the checkpoint weights on 2,280 predictions.
+
+A 1,030-token prompt followed by one generated token crossed the local ring boundary with the full model. Whole prefill and 97-token chunks gave identical final logits after reset. The attention operator also matched independent chronological CPU outputs at positions 0, 1,023, 1,024 and 1,030. A warmed five-token prefill and one-token decode recorded zero C++ heap allocations on the calling thread and zero CUDA allocation calls. Nsight recorded 576 packed K3 kernels and 288 INT8 cache writes across those six input positions. Physically filling 65,536 positions remains the acceptance test in step 4. [Native reference comparison](benchmarks/results/inkling2-mini-k3/native-session-oracle-v1/native-session.log) · [Full-model ring test](benchmarks/results/inkling2-mini-k3/native-session-oracle-v1/native-wrap.log) · [Nsight dispatch counts](benchmarks/results/inkling2-mini-k3/native-session-oracle-v1/native-profile.json)
+
+To reproduce the two reference captures and native tests on the local checkpoint, run the following after the build.
+
+```sh
+export PYTHONPATH=.:third_party/cache/inkling-reference/deps:third_party/cache/inkling-reference/site
+export HF_HUB_OFFLINE=1 OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2
+py=third_party/cache/unsloth-nvfp4-env/bin/python
+results=benchmarks/results/inkling2-mini-k3
+"$py" -m engines.inkling.native_oracle "$compact" "$results/native-operator-oracle-v1"
+"$py" -m engines.inkling.session_oracle "$compact" "$results/native-session-oracle-v1"
+build/inkling-native/inkling-validate-operators "$compact" "$results/native-operator-oracle-v1"
+build/inkling-native/inkling-validate-session "$compact" "$results/native-session-oracle-v1"
+build/inkling-native/inkling-test-ring
+build/inkling-native/inkling-validate-session "$compact" --wrap
+```
 
 ## Experiment status on 22 November 2026
 
