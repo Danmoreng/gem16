@@ -14,18 +14,25 @@ def measure(args):
     sampler = TelemetrySampler(0.1)
     gpu = subprocess.check_output(["nvidia-smi", "--query-gpu=name,uuid,driver_version,memory.total",
                                    "--format=csv,noheader", "--id=0"], text=True).strip()
-    sampler.start()
-    try:
-        run = subprocess.run([binary, "time", args.checkpoint, str(args.capacity), str(args.output),
-                              str(args.repeats), *(["--fill-final"] if args.fill_final else [])], input=ids, stdout=subprocess.PIPE, check=True)
-    finally:
-        telemetry = sampler.stop()
+    # The working branch and build target may advance while a physical fill is
+    # running. Execute the same open inode whose digest we record at admission.
+    checkout = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    manifest = hashlib.sha256((args.checkpoint / "checkpoint.json").read_bytes()).hexdigest()
+    with binary.open("rb") as executable:
+        digest = hashlib.sha256(executable.read()).hexdigest()
+        fd = executable.fileno()
+        sampler.start()
+        try:
+            run = subprocess.run([binary, "time", args.checkpoint, str(args.capacity), str(args.output),
+                                  str(args.repeats), *(["--fill-final"] if args.fill_final else [])],
+                                 executable=f"/proc/self/fd/{fd}", pass_fds=(fd,),
+                                 input=ids, stdout=subprocess.PIPE, check=True)
+        finally:
+            telemetry = sampler.stop()
     samples = [json.loads(line) for line in run.stdout.splitlines()]
     if len(samples) != args.repeats or any(s["ids"] != samples[0]["ids"] for s in samples):
         raise RuntimeError("incomplete or nondeterministic benchmark")
-    return dict(commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-                binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
-                manifest_sha256=hashlib.sha256((args.checkpoint/"checkpoint.json").read_bytes()).hexdigest(),
+    return dict(checkout_at_start=checkout, binary_sha256=digest, manifest_sha256=manifest,
                 ids_sha256=hashlib.sha256(ids).hexdigest(), gpu=gpu, telemetry=telemetry,
                 policy="warmed single-slot, reset for every sample, fixed greedy output including EOS",
                 samples=samples)
