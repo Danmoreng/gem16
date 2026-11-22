@@ -87,7 +87,7 @@ __global__ void pack_prompt_queries(const Frame* frames, int rows, uint4* dst) {
   }
   dst[((tile * 24 + head) * 8 + k) * 32 + lane] = make_uint4(regs[0], regs[1], regs[2], regs[3]);
 }
-// Global visits stage one INT8 tile for all three query heads of a KV head.
+// Grouped visits stage one INT8 tile for all three query heads of a KV head.
 template <int Q, int G>
 __global__ void tiled_prompt_scores(const KvRow* history, const KvRow* fresh, int slots, int base, int first, int take,
                                     int pitch, const Frame* frames, const BFloat* profile, BFloat* scores, int h0,
@@ -97,13 +97,14 @@ __global__ void tiled_prompt_scores(const KvRow* history, const KvRow* fresh, in
       key = left + blockIdx.z * 64;
   int last = base + min(q + Q - 1, first + take - 1);
   if (key > last) return;
-  constexpr int stride = G == 3 ? 136 : 128;
-  constexpr int query_elements = G == 3 ? 0 : Q * stride;
+  constexpr bool packed_queries = G == 3;
+  constexpr int stride = packed_queries ? 136 : 128;
+  constexpr int query_elements = packed_queries ? 0 : Q * stride;
   constexpr int operand_words = (query_elements + 64 * stride) / 2;
   constexpr int result_words = G * Q * 64;
   __shared__ __align__(32) float shared[operand_words > result_words ? operand_words : result_words];
   auto queries = reinterpret_cast<BFloat*>(shared), keys = queries + query_elements;
-  if constexpr (G == 1) {
+  if constexpr (!packed_queries) {
     for (int i = threadIdx.x; i < Q * 128; i += blockDim.x) {
       int row = q + i / 128;
       queries[i] = __float2bfloat16_rn(row < first + take ? frames[row].q[h * 128 + i % 128] : 0.f);
@@ -126,7 +127,7 @@ __global__ void tiled_prompt_scores(const KvRow* history, const KvRow* fresh, in
 #pragma unroll
     for (int g = 0; g < G; ++g) {
       wmma::fragment<wmma::matrix_a, 16, 16, 16, BFloat, wmma::row_major> a;
-      if constexpr (G == 3) {
+      if constexpr (packed_queries) {
         size_t tile = ((q - first + rm) / 16 * 24 + h + g) * 8 + k / 16;
         // A missing second half of a query tile contributes only masked rows.
         uint4 av = q + rm < first + take ? packed[tile * 32 + threadIdx.x % 32] : make_uint4(0, 0, 0, 0);
@@ -165,18 +166,19 @@ __global__ void tiled_prompt_values(const KvRow* history, const KvRow* fresh, in
                                     int pitch, int max_tiles, const BFloat* scores, float* partial, int heads, int h0,
                                     const Frame* frames) {
   using namespace nvcuda;
-  constexpr int columns = G == 3 ? 128 : 64, halves = columns / 64, blocks_per_head = 128 / columns;
+  constexpr bool long_band = Q == 32;
+  constexpr int columns = long_band ? 128 : 64, halves = columns / 64, blocks_per_head = 128 / columns;
   int h = h0 + (blockIdx.y / blocks_per_head) * G, dim = (blockIdx.y % blocks_per_head) * columns,
       q = first + blockIdx.x * Q;
   int left = max(0, base + q - slots + 1), start = left + blockIdx.z * prefill_value_span;
   int last = min(base + min(q + Q - 1, first + take - 1), start + prefill_value_span - 1);
-  constexpr int pstride = G == 3 ? 40 : 32, vstride = G == 3 ? 136 : 64;
+  constexpr int pstride = long_band ? 40 : 32, vstride = long_band ? 136 : 64;
   constexpr int operand_words = (G * Q * pstride + 32 * vstride) / 2;
   constexpr int result_words = G * Q * 64;
   __shared__ __align__(32) float shared[operand_words > result_words ? operand_words : result_words];
   auto prob = reinterpret_cast<BFloat*>(shared), values = prob + G * Q * pstride;
   __shared__ float2 norms[G * Q];
-  if constexpr (G == 3) {
+  if constexpr (long_band) {
     int i = threadIdx.x;
     if (i < G * Q && q + i % Q < first + take) norms[i] = frames[q + i % Q].attention_norm[h + i / Q];
     __syncthreads();
@@ -191,7 +193,7 @@ __global__ void tiled_prompt_values(const KvRow* history, const KvRow* fresh, in
       BFloat p = __float2bfloat16_rn(0);
       if (row < first + take && dist >= 0 && dist < count) {
         p = scores[size_t(row - first) * pitch + (h + g - h0) * count + count - 1 - dist];
-        if constexpr (G == 3) {
+        if constexpr (long_band) {
           float2 norm = norms[i / 32];
           p = __float2bfloat16_rn(expf(float(p) - norm.x) / norm.y);
         }
@@ -236,18 +238,17 @@ __global__ void tiled_prompt_values(const KvRow* history, const KvRow* fresh, in
 }
 // Each consecutive group of queries shares a key tile. Band offsets are
 // relative to the current prompt chunk, while base is the absolute cache position.
-template <int Queries>
+template <int Queries, int Group = (Queries == 32 ? 3 : 1)>
 void launch_prompt_band(KvRow* history, const KvRow* fresh, int slots, int base, int first, int take, int pitch,
                         int tiles, Frame* f, const BFloat* profile, float* scores, float* partials, cudaStream_t stream,
                         int heads, int h0, const uint4* packed) {
-  constexpr int group = Queries == 32 ? 3 : 1;
   auto rounded_scores = reinterpret_cast<BFloat*>(scores);
   const int max_count = pitch / heads;
   const int threads = std::min(base + first + 1, slots) < 1024 ? 32 : 256;
-  tiled_prompt_scores<Queries, group>
-      <<<dim3((take + Queries - 1) / Queries, heads / group, (max_count + Queries - 1 + 63) / 64), 8 * Queries, 0,
+  tiled_prompt_scores<Queries, Group>
+      <<<dim3((take + Queries - 1) / Queries, heads / Group, (max_count + Queries - 1 + 63) / 64), 8 * Queries, 0,
          stream>>>(history, fresh, slots, base, first, take, pitch, f, profile, rounded_scores, h0, packed);
-  if constexpr (group == 3) {
+  if constexpr (Queries == 32) {
     int blocks = (max_count + 1023) / 1024;
     auto stats = reinterpret_cast<float2*>(partials);
     tile_normalizer<<<dim3(blocks, heads, take), 256, 0, stream>>>(rounded_scores, first, slots, base, pitch, heads,
@@ -256,8 +257,8 @@ void launch_prompt_band(KvRow* history, const KvRow* fresh, int slots, int base,
   } else {
     prompt_softmax<<<dim3(heads, 1, take), threads, 0, stream>>>(rounded_scores, f, first, base, slots, pitch, h0);
   }
-  tiled_prompt_values<Queries, group>
-      <<<dim3((take + Queries - 1) / Queries, heads / group * (group == 3 ? 1 : 2), tiles), 8 * Queries, 0, stream>>>(
+  tiled_prompt_values<Queries, Group>
+      <<<dim3((take + Queries - 1) / Queries, heads / Group * (Queries == 32 ? 1 : 2), tiles), 8 * Queries, 0, stream>>>(
           history, fresh, slots, base, first, take, pitch, tiles, rounded_scores, partials, heads, h0, f);
   prompt_merge<<<dim3(heads, 1, take), 128, 0, stream>>>(partials, f, first, tiles, heads, h0);
 }

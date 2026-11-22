@@ -108,9 +108,13 @@ void check_prefill_bands() {
       int take = std::min(band, rows - first), count = std::min(slots, base + first + 1);
       if (count < 1024) take = std::min(take, 1024 - count);
       int heads = slots == 1024 ? 3 : 12;
-      if (queries == 32) pack_prompt_queries<<<dim3((take + 15) / 16, 24), 256>>>(frames + first, take, packed);
+      if (queries == 32 || take >= 16)
+        pack_prompt_queries<<<dim3((take + 15) / 16, 24), 256>>>(frames + first, take, packed);
       for (int h = 0; h < 24; h += heads) {
-        if (queries == 16)
+        if (queries == 16 && take >= 16)
+          launch_prompt_band<16, 3>(cache, fresh, slots, base, first, take, slots * heads, tiles, frames, profile, scores,
+                                    partials, nullptr, heads, h, packed);
+        else if (queries == 16)
           launch_prompt_band<16>(cache, fresh, slots, base, first, take, slots * heads, tiles, frames, profile, scores,
                                  partials, nullptr, heads, h, packed);
         else
@@ -216,14 +220,14 @@ int main() try {
     input<<<8, 128>>>(pos, k, v);
     write_kv<<<dim3(16, 2), 64>>>(local + pos % 1024, k, v);
     write_kv<<<dim3(16, 2), 64>>>(global + pos, k, v);
-    if (pos == 0 || pos == 1023 || pos == 1024 || pos == 1030) {
+    if (pos == 0 || pos == 1023 || pos == 1024 || pos == 1025 || pos == 1030) {
       check(local, 1024, pos, q, r, profile, sink, gate, scores, y);
       check(global, capacity, pos, q, r, profile, sink, gate, scores, y);
     }
   }
   check_prefill_bands();
   check_long();
-  std::cout << "INT8 local/global outputs match independent chronological history at 0, 1023, 1024, 1030\n";
+  std::cout << "INT8 local/global outputs match independent chronological history at 0, 1023, 1024, 1025, 1030\n";
   return 0;
 } catch (const std::exception& e) {
   std::cerr << e.what() << '\n';
