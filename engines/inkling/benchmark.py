@@ -3,9 +3,10 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+from statistics import median
 import subprocess
 
-from tools.benchmark_server import TelemetrySampler
+from tools.benchmark_server import TelemetrySampler, percentile
 
 
 def measure(args):
@@ -14,6 +15,8 @@ def measure(args):
     sampler = TelemetrySampler(0.1)
     gpu = subprocess.check_output(["nvidia-smi", "--query-gpu=name,uuid,driver_version,memory.total",
                                    "--format=csv,noheader", "--id=0"], text=True).strip()
+    power_limit = subprocess.check_output(["nvidia-smi", "--query-gpu=power.limit", "--format=csv,noheader",
+                                           "--id=0"], text=True).strip()
     # The working branch and build target may advance while a physical fill is
     # running. Execute the same open inode whose digest we record at admission.
     checkout = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -34,8 +37,17 @@ def measure(args):
     samples = [json.loads(line) for line in run.stdout.splitlines()]
     if len(samples) != args.repeats or any(s["ids"] != samples[0]["ids"] for s in samples):
         raise RuntimeError("incomplete or nondeterministic benchmark")
+    for sample in samples:
+        # Older benchmark binaries did not report individual token times.
+        intervals = sample.get("decode_token_ms")
+        if intervals is not None:
+            if len(intervals) != args.output - 1:
+                raise RuntimeError("incomplete decode timing")
+            if intervals:
+                sample["decode_token_median_ms"] = median(intervals)
+                sample["decode_token_p95_ms"] = percentile(intervals, 0.95)
     return dict(checkout_at_start=checkout, binary_sha256=digest, manifest_sha256=manifest,
-                ids_sha256=hashlib.sha256(ids).hexdigest(), gpu=gpu, telemetry=telemetry,
+                ids_sha256=hashlib.sha256(ids).hexdigest(), gpu=gpu, gpu_power_limit=power_limit, telemetry=telemetry,
                 policy="warmed single-slot, reset for every sample, fixed greedy output including EOS",
                 samples=samples)
 

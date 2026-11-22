@@ -13,6 +13,7 @@
 namespace {
 using Clock = std::chrono::steady_clock;
 using namespace inkling;
+enum class Profile { none, both, prefill, decode };
 
 int positive(std::string_view text, int limit) {
   int value = 0;
@@ -42,7 +43,8 @@ double seconds(Clock::time_point start, Clock::time_point end) {
 }
 
 // Diagnostic only. Stream every teacher-forced position for an independent comparison.
-void replay(Session& session, std::span<const int> ids, const char* path, size_t chunk, bool all) {
+void replay(Session& session, std::span<const int> ids, const char* path, size_t chunk, bool all, bool decode) {
+  if (decode && chunk >= ids.size()) throw std::invalid_argument("decode replay needs a prompt and continuation");
   std::ofstream file(path, std::ios::binary);
   file.exceptions(std::ios::failbit | std::ios::badbit);
   std::vector<float> row(vocabulary);
@@ -65,6 +67,8 @@ void replay(Session& session, std::span<const int> ids, const char* path, size_t
       observe(&output, session.logits(), nullptr);
     }
     ids = ids.subspan(take);
+    // Use the ordinary one-token graph after the initial batched prefix.
+    if (decode) chunk = 1;
   }
   file.close();
 }
@@ -74,19 +78,23 @@ int main(int argc, char** argv) try {
   using namespace inkling;
   if (argc < 5)
     throw std::runtime_error(
-        "usage: inkling-bench time MODEL CAPACITY OUTPUT REPEATS [--tensor-prefill] [--profile] [--progress] "
+        "usage: inkling-bench time MODEL CAPACITY OUTPUT REPEATS [--tensor-prefill] "
+        "[--profile|--profile-prefill|--profile-decode] [--progress] "
         "[--fill-final]\n"
-        "       inkling-bench replay|replay-all MODEL CAPACITY LOGITS [CHUNK] [--tensor-prefill]; prompt IDs on stdin");
+        "       inkling-bench replay|replay-all MODEL CAPACITY LOGITS [CHUNK] [--tensor-prefill]\n"
+        "       inkling-bench replay-decode MODEL CAPACITY LOGITS PREFIX [--tensor-prefill]; token IDs on stdin");
   const std::string_view mode = argv[1];
-  bool all = mode == "replay-all", diagnostic = all || mode == "replay";
-  bool fill_final = false, profile = false, progress = false, tensor = false;
+  bool all = mode == "replay-all", decode = mode == "replay-decode", diagnostic = all || decode || mode == "replay";
+  bool fill_final = false, progress = false, tensor = false;
+  Profile profile = Profile::none;
   if (!diagnostic && (mode != "time" || argc < 6)) throw std::invalid_argument("invalid benchmark mode");
   size_t chunk = 1;
   int opt = diagnostic ? 5 : 6;
   if (diagnostic && argc > 5 && !std::string_view(argv[5]).starts_with("--")) {
     chunk = positive(argv[5], 1048576);
     ++opt;
-  }
+  } else if (decode)
+    throw std::invalid_argument("missing decode replay prefix length");
   for (; opt < argc; ++opt) {
     std::string_view flag = argv[opt];
     if (flag == "--tensor-prefill")
@@ -95,8 +103,12 @@ int main(int argc, char** argv) try {
       progress = true;
     else if (!diagnostic && flag == "--fill-final")
       fill_final = true;
-    else if (!diagnostic && flag == "--profile")
-      profile = true;
+    else if (!diagnostic && profile == Profile::none && flag == "--profile")
+      profile = Profile::both;
+    else if (!diagnostic && profile == Profile::none && flag == "--profile-prefill")
+      profile = Profile::prefill;
+    else if (!diagnostic && profile == Profile::none && flag == "--profile-decode")
+      profile = Profile::decode;
     else
       throw std::invalid_argument("unknown benchmark flag");
   }
@@ -107,13 +119,16 @@ int main(int argc, char** argv) try {
   Checkpoint model(argv[2]);
   Session session(model, capacity, false, tensor ? PrefillBackend::tensor_k3 : PrefillBackend::strict);
   if (diagnostic) {
-    replay(session, ids, argv[4], chunk, all);
+    replay(session, ids, argv[4], chunk, all, decode);
     return 0;
   }
   std::vector<int> generated(outputs);
+  std::vector<Clock::time_point> available(outputs);
   for (int r = 0; r < repeats; ++r) {
     session.reset();
-    if (profile) check_cuda(cudaProfilerStart());
+    const bool prefill_profile = profile == Profile::prefill && r == repeats - 1;
+    const bool decode_profile = profile == Profile::decode && r == repeats - 1;
+    if (profile == Profile::both || prefill_profile) check_cuda(cudaProfilerStart());
     auto start = Clock::now();
     struct Progress {
       Clock::time_point start;
@@ -128,15 +143,17 @@ int main(int argc, char** argv) try {
     session.prefill_interruptible(ids, nullptr, &state, progress ? +report : nullptr);
     check_cuda(cudaDeviceSynchronize());
     auto prompt_end = Clock::now();
+    if (prefill_profile) check_cuda(cudaProfilerStop());
     generated[0] = session.next_id();
-    auto first = Clock::now();
+    available[0] = Clock::now();
+    if (decode_profile) check_cuda(cudaProfilerStart());
     for (int n = 1; n < outputs; ++n) {
       session.prefill(std::span(&generated[n - 1], 1));
       generated[n] = session.next_id();
+      available[n] = Clock::now();
       if (progress && (n + 1) % 128 == 0) std::cerr << "generated=" << n + 1 << '\n';
     }
-    auto end = Clock::now();
-    if (profile) check_cuda(cudaProfilerStop());
+    if (profile == Profile::both || decode_profile) check_cuda(cudaProfilerStop());
     // A fixed-length fill measures generation through EOS. Consume the last
     // emitted ID separately so all requested physical K/V positions are written.
     if (fill_final) {
@@ -151,9 +168,13 @@ int main(int argc, char** argv) try {
               << "\",\"progress_sync\":" << (progress ? "true" : "false")
               << ",\"filled_positions\":" << ids.size() + outputs - (fill_final ? 0 : 1)
               << ",\"output_tokens\":" << outputs << ",\"prefill_s\":" << seconds(start, prompt_end)
-              << ",\"ttft_s\":" << seconds(start, first) << ",\"decode_s\":" << seconds(first, end)
+              << ",\"ttft_s\":" << seconds(start, available.front())
+              << ",\"decode_s\":" << seconds(available.front(), available.back())
               << ",\"free_ready_bytes\":" << session.startup_memory().free_when_ready << ",\"free_end_bytes\":" << free
-              << ",\"total_bytes\":" << total << ",\"ids\":[";
+              << ",\"total_bytes\":" << total << ",\"decode_token_ms\":[";
+    for (int i = 1; i < outputs; ++i)
+      std::cout << (i > 1 ? "," : "") << 1000 * seconds(available[i - 1], available[i]);
+    std::cout << "],\"ids\":[";
     for (int i = 0; i < outputs; ++i) std::cout << (i ? "," : "") << generated[i];
     std::cout << "]}" << std::endl;
   }
