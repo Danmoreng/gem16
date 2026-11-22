@@ -118,7 +118,7 @@ Checkpoint::Checkpoint(const std::filesystem::path& path) {
 Plan::Plan(int capacity) : capacity(capacity) {
   require(capacity > 0 && capacity <= 1048576, "capacity outside 1..1048576");
   bank_bytes = std::min(capacity, prefill_rows) * bank_per_row;
-  work_bytes = std::max(size_t(16)<<20, (size_t(8)<<20) + size_t(capacity)*24*sizeof(float)) + prefill_frame_bytes(capacity);
+  work_bytes = std::max(size_t(16)<<20, (size_t(8)<<20) + size_t(capacity)*24*sizeof(float)) + prefill_frame_bytes(capacity) + attention_partial_bytes();
   for (int i=0;i<48;++i) {
     int layer = i<6 ? i : i<42 ? 6+(i-6)%12 : i-24;
     int slots = layer%6==5 ? capacity : std::min(capacity,1024);

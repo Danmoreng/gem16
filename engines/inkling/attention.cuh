@@ -67,3 +67,59 @@ __global__ void attention_values(const KvRow* cache, int slots, int pos, int cou
   }
   out[h * 128 + i] = bf(bf(sum) / (1.f + expf(-gate[h * 128 + i])));
 }
+
+// One warp reads each INT8 key for its three query heads. Preserve the
+// scalar path's dot-product order, relative-table cutoff and BF16 boundaries.
+__global__ void global_scores(const KvRow* cache, int count, const float* q, const float* r, const BFloat* profile,
+                              float* scores) {
+  int t = blockIdx.x * 8 + threadIdx.x / 32, kv = blockIdx.y, lane = threadIdx.x % 32;
+  if (t >= count) return;
+  float dot[3]{};
+  for (int i = lane; i < 128; i += 32) {
+    float k = unpack(cache[t], 0, kv * 128 + i);
+#pragma unroll
+    for (int j = 0; j < 3; ++j) dot[j] = fmaf(q[(kv * 3 + j) * 128 + i], k, dot[j]);
+  }
+  int distance = count - 1 - t;
+  float coefficient = lane < 16 && distance < 1024 ? float(profile[lane * 1024 + distance]) : 0;
+#pragma unroll
+  for (int j = 0; j < 3; ++j) {
+    int h = kv * 3 + j;
+    float bias = lane < 16 ? r[h * 16 + lane] * coefficient : 0;
+    float score = warp_sum(dot[j]);
+    bias = warp_sum(bias);
+    if (!lane) scores[h * count + t] = bf(bf(bf(score) * 0.08838834764831845f) + bf(bias));
+  }
+}
+
+// Probabilities have already been normalized with the sink and rounded.
+// Each CTA accumulates one contiguous span for three heads sharing V.
+constexpr int value_tile = 128;
+__global__ void global_values(const KvRow* cache, int count, const float* scores, float* partials) {
+  int kv = blockIdx.y, i = threadIdx.x;
+  int end = min(count, int(blockIdx.x + 1) * value_tile);
+  float acc[3]{};
+  for (int t = blockIdx.x * value_tile; t < end; ++t) {
+    float v = unpack(cache[t], 1, kv * 128 + i);
+#pragma unroll
+    for (int j = 0; j < 3; ++j) acc[j] = fmaf(scores[(kv * 3 + j) * count + t], v, acc[j]);
+  }
+#pragma unroll
+  for (int j = 0; j < 3; ++j) partials[(blockIdx.x * 24 + kv * 3 + j) * 128 + i] = acc[j];
+}
+
+__global__ void merge_values(const float* partials, int tiles, const float* gate, float* out) {
+  int i = blockIdx.x * 128 + threadIdx.x;
+  float sum = 0;
+  for (int t = 0; t < tiles; ++t) sum += partials[t * 3072 + i];
+  out[i] = bf(bf(sum) / (1.f + expf(-gate[i])));
+}
+
+void split_attention(const KvRow* rows, int count, const float* q, const float* relative, const BFloat* table,
+                     float* scores, const float* sinks, const float* gate, float* partials, float* output) {
+  int tiles = (count + value_tile - 1) / value_tile;
+  global_scores<<<dim3((count + 7) / 8, 8), 256>>>(rows, count, q, relative, table, scores);
+  attention_softmax<<<24, 256>>>(scores, sinks, count);
+  global_values<<<dim3(tiles, 8), 128>>>(rows, count, scores, partials);
+  merge_values<<<24, 128>>>(partials, tiles, gate, output);
+}

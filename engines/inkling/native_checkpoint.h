@@ -42,6 +42,7 @@ struct Plan {
   static constexpr size_t conv_bytes = 48 * 3 * (2*1024 + 2*2304) * sizeof(uint16_t);
   static constexpr size_t bank_per_row = 8 * 2304 * sizeof(float);
   size_t bank_bytes;
+  size_t attention_partial_bytes() const { return ((size_t(capacity) + 127) / 128) * 3072 * sizeof(float); }
   size_t work_bytes;
   static constexpr size_t desktop_reserve = 768 << 20;
   size_t state_bytes() const { return cache_bytes + conv_bytes + bank_bytes + work_bytes; }

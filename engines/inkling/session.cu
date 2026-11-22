@@ -230,7 +230,7 @@ struct Session::Impl {
   Frame* frames;
   Banks* banks;
   Work* w;
-  float* scores;
+  float *scores, *attention_partials;
   int* host_id = nullptr;
   Blas blas;
   Impl(Checkpoint& model, int capacity) : resident(model, Plan(capacity)), plan(resident.plan) {
@@ -251,7 +251,10 @@ struct Session::Impl {
     w = reinterpret_cast<Work*>(cache + workspace_offset + padding);
     frames = reinterpret_cast<Frame*>(w + 1);
     scores = reinterpret_cast<float*>(frames + std::min(prefill_rows, capacity));
-    if (padding + sizeof(Work) + prefill_frame_bytes(capacity) + size_t(capacity) * 24 * sizeof(float) > p.work_bytes)
+    attention_partials = scores + size_t(capacity) * 24;
+    if (padding + p.attention_partial_bytes() + sizeof(Work) + prefill_frame_bytes(capacity) +
+            size_t(capacity) * 24 * sizeof(float) >
+        p.work_bytes)
       throw std::runtime_error("attention workspace too small");
     initialize_operators();
     check_blas(cublasSetWorkspace(blas.handle, w->blas_workspace, sizeof(w->blas_workspace)));
@@ -310,11 +313,16 @@ struct Session::Impl {
     auto rows = reinterpret_cast<KvRow*>(cache + visit.cache_offset);
     int count = std::min(pos + 1, visit.slots);
     write_kv<<<dim3(16, 2), 64>>>(rows + pos % visit.slots, f->k, f->v);
-    attention_scores<<<dim3((count + 7) / 8, 24), 256>>>(rows, visit.slots, pos, count, f->q, f->relative,
-                                                         layer.rel_table, scores);
-    const int softmax_threads = count < 1024 ? 32 : 256;
-    attention_softmax<<<24, softmax_threads>>>(scores, f->sinks, count);
-    attention_values<<<24, 128>>>(rows, visit.slots, pos, count, scores, f->gate, w->attended);
+    if (full && count >= 2048) {
+      split_attention(rows, count, f->q, f->relative, layer.rel_table, scores, f->sinks, f->gate, attention_partials,
+                      w->attended);
+    } else {
+      attention_scores<<<dim3((count + 7) / 8, 24), 256>>>(rows, visit.slots, pos, count, f->q, f->relative,
+                                                           layer.rel_table, scores);
+      const int softmax_threads = count < 1024 ? 32 : 256;
+      attention_softmax<<<24, softmax_threads>>>(scores, f->sinks, count);
+      attention_values<<<24, 128>>>(rows, visit.slots, pos, count, scores, f->gate, w->attended);
+    }
     project(layer.out, w->attended, f->sub);
     short_conv<<<18, 128>>>(f->sub, hist + 6 * 1024, H, pos, layer.post_attn, nullptr);
   }

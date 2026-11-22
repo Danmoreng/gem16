@@ -67,6 +67,80 @@ void check(const KvRow* rows, int slots, int pos, const float* q, const float* r
     }
   }
 }
+// Populate a legal INT8 cache with distinct per-head groups. Long tests
+// examine the global path, where physical and chronological slots coincide.
+__global__ void populate(KvRow* rows) {
+  int pos = blockIdx.x;
+  for (int i = threadIdx.x; i < 1024; i += blockDim.x) {
+    rows[pos].codes[0][i] = key(pos, i);
+    rows[pos].codes[1][i] = value(pos, i);
+  }
+  if (threadIdx.x < 16) {
+    rows[pos].scales[0][threadIdx.x] = __float2half(1.f);
+    rows[pos].scales[1][threadIdx.x] = __float2half(threadIdx.x % 2 ? .5f : 1.f);
+  }
+}
+void check_long() {
+  constexpr int cap = 65536;
+  DeviceBuffer cache, scratch;
+  cache.allocate(sizeof(KvRow) * cap);
+  scratch.allocate((24 * cap + (cap / value_tile) * 3072 + 32768) * sizeof(float));
+  auto rows = reinterpret_cast<KvRow*>(cache.data);
+  auto scores = reinterpret_cast<float*>(scratch.data);
+  auto partials = scores + 24 * cap, q = partials + (cap / value_tile) * 3072, rel = q + 3072, gate = rel + 384,
+       sink = gate + 3072;
+  auto out = sink + 24;
+  auto profile = reinterpret_cast<BFloat*>(out + 3072);
+  setup<<<128, 128>>>(q, rel, profile, sink, gate);
+  populate<<<cap, 128>>>(rows);
+  std::vector<float> result(3072);
+  cudaEvent_t start, end;
+  check_cuda(cudaEventCreate(&start));
+  check_cuda(cudaEventCreate(&end));
+  for (int count : {2048, 8192, 32769, 65536}) {
+    for (int split : {0, 1}) {
+      check_cuda(cudaEventRecord(start));
+      for (int repeat = 0; repeat < 3; ++repeat) {
+        if (split)
+          split_attention(rows, count, q, rel, profile, scores, sink, gate, partials, out);
+        else {
+          attention_scores<<<dim3((count + 7) / 8, 24), 256>>>(rows, cap, count - 1, count, q, rel, profile, scores);
+          attention_softmax<<<24, 256>>>(scores, sink, count);
+          attention_values<<<24, 128>>>(rows, cap, count - 1, count, scores, gate, out);
+        }
+      }
+      check_cuda(cudaEventRecord(end));
+      check_cuda(cudaEventSynchronize(end));
+      float ms;
+      check_cuda(cudaEventElapsedTime(&ms, start, end));
+      std::cout << "global_context=" << count << " split=" << split << " operator_ms=" << ms / 3 << '\n';
+      check_cuda(cudaMemcpy(result.data(), out, result.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      for (int head = 0; head < 24; ++head) {
+        std::vector<float> probabilities(count);
+        double denom = std::exp(.75);
+        for (int t = 0; t < count; ++t) {
+          int distance = count - 1 - t;
+          float bias = distance < 1024 ? ((distance % 5) - 2) * .25f : 0;
+          float dot = key(t, (head / 3) * 128) * .08838834764831845f;
+          probabilities[t] = std::exp(rounded(rounded(dot) + bias));
+          denom += probabilities[t];
+        }
+        for (float& v : probabilities) v = rounded(v / denom);
+        for (int dim : {0, 14, 62, 63, 64, 91, 127}) {
+          int ch = (head / 3) * 128 + dim;
+          double expected = 0;
+          for (int t = 0; t < count; ++t) expected += probabilities[t] * value(t, ch) * (dim >= 64 ? .5 : 1.);
+          float gold = rounded(rounded(expected) * .5f);
+          float got = result[head * 128 + dim];
+          if (!(std::abs(gold - got) <= std::max(1.e-6f, .008f * std::abs(gold))))
+            throw std::runtime_error("long global attention differs from the CPU oracle");
+        }
+      }
+    }
+  }
+  check_cuda(cudaEventDestroy(start));
+  check_cuda(cudaEventDestroy(end));
+}
 }  // namespace
 int main() try {
   DeviceBuffer history, work;
@@ -88,6 +162,7 @@ int main() try {
       check(global, capacity, pos, q, r, profile, sink, gate, scores, y);
     }
   }
+  check_long();
   std::cout << "INT8 local/global outputs match independent chronological history at 0, 1023, 1024, 1030\n";
   return 0;
 } catch (const std::exception& e) {
