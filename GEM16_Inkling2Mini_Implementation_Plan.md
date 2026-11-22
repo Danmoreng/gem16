@@ -65,6 +65,12 @@ build/inkling-native/inkling-test-ring
 build/inkling-native/inkling-validate-session "$compact" --wrap
 ```
 
+### Single-request performance baseline
+
+Run `python3 -m engines.inkling.benchmark CHECKPOINT PROMPT.ids` from the repository root. Supply whitespace-separated tokenizer IDs. The default measures three runs of one warmed session with a reset before each run at capacity 65,536, with eight greedy outputs including any EOS. Prefill includes the last prompt position's vocabulary projection and a CUDA synchronization. Time to first token includes the host readback. Decode time covers the seven subsequent tokens. Telemetry samples total GPU usage (including the desktop) at approximately 100 ms intervals. The JSON includes each sample, output IDs, binary and input hashes, GPU and driver.
+
+The initial workload uses the first 32 raw tokenizer IDs from `engines/inkling/native_main.cpp` at `2691c56`. On RTX 5080 Laptop, the scalar runner took 9.56 s for prefill and 2.10 s for the following seven outputs. A separate Nsight capture (eight prompt positions and four outputs) attributed 91.8% of GPU kernel time to K3 tiles. Against independent incremental compact INT8 inference the scalar path agreed on 63 of the first 64 teacher-forced code predictions, mean KL 0.00536. Generate native FP32 logits in tmpfs with `inkling-bench replay CHECKPOINT CAPACITY FILE < PROMPT.ids`; use `python -m engines.inkling.compare_replay CHECKPOINT PROMPT.ids FILE` in the offline reference environment. [Raw benchmark](benchmarks/results/inkling2-mini-k3/performance-v1/base-telemetry.json) · [Per-position quality](benchmarks/results/inkling2-mini-k3/performance-v1/baseline-quality.json)
+
 ## Experiment status on 22 November 2026
 
 The pinned original text/vision weight shard and tokenizer/config files are installed directly on the external SSD under `/mnt/PortableSSD/gem16/checkpoints/Inkling-2-Mini-6e7c824`. The full 19,526,019,168-byte shard passed its Hub SHA-256 check. File sizes, hashes and revision are in the [source lock](models/inkling-2-mini-source.lock.json). The external volume must be mounted when reading the source.
