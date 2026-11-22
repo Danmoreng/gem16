@@ -1,0 +1,174 @@
+{
+  "model": "Inkling-2-Mini calibrated K3 experts, FP8 large text matrices, INT8 K and V",
+  "source_revision": "6e7c8248f75265bdd4fbab5273304243b5d8c2cb",
+  "manifest_sha256": "443ab8c9310d041fef4967c7418a43c22d6ca650387d95bac27d466122be1af5",
+  "platform": {
+    "gpu": "RTX 5080 Laptop GPU, SM120, 16303 MiB",
+    "driver": "620.70.06",
+    "nvcc": "13.4.92",
+    "host_compiler": "GCC 16.2.1"
+  },
+  "timing": "Warmed single slot, reset cache before each prompt, all 48 visits. Prefill includes final vocabulary projection and device synchronization. Full fills synchronize each prompt chunk and consume the last emitted token. Decode seconds cover output_tokens minus one. Total GPU usage sampled every 100 ms.",
+  "reproduction": [
+    "python -m engines.inkling.context_probe CHECKPOINT --prompt-length 64512 > ledger.ids",
+    "python3 -m engines.inkling.benchmark CHECKPOINT ledger.ids --capacity 65536 --tensor-prefill --fill-final --progress --output 1024 --repeats 1 > run.json",
+    "python -m engines.inkling.context_probe CHECKPOINT --score-benchmark run.json"
+  ],
+  "strict_comparison_2051": {
+    "sample": 0,
+    "capacity": 65536,
+    "prompt_tokens": 2051,
+    "output_tokens": 4,
+    "prefill_s": 72.43708513,
+    "ttft_s": 72.43710701,
+    "decode_s": 0.37592034,
+    "free_ready_bytes": 4220452864,
+    "free_end_bytes": 4220452864,
+    "total_bytes": 16674324480,
+    "ids": [
+      1178,
+      65032,
+      29,
+      198
+    ]
+  },
+  "runs": {
+    "physical-router-65536": {
+      "revision": "678d1e5080184595a166f215a3c3233210850989",
+      "binary_sha256": "478f5e506e1a769277717de298245fa51d5617534e5a01295056b0ab1d308769",
+      "prompt_file_sha256": "3564932a38e3486c50e59fb18d012f16f691caf0c8e07add07c34317f753e0b8",
+      "peak_gpu_mib": 12521.0,
+      "samples": [
+        {
+          "prompt_tokens": 64512,
+          "prefill_s": 105.7930805,
+          "ttft_s": 105.7931001,
+          "decode_s": 111.5721259,
+          "output_tokens": 1024,
+          "filled_positions": 65536,
+          "capacity": 65536,
+          "free_end_bytes": 3545169920,
+          "progress_sync": true
+        }
+      ],
+      "response_before_first_eos": {
+        "output_to_eos": 429,
+        "eos": true,
+        "answer": "{\"BRAMBLE\":17329,\"ORCHID\":84671,\"LARCH\":39581,\"fix\":\"return i % n\"}",
+        "retrieval": {
+          "BRAMBLE": true,
+          "ORCHID": true,
+          "LARCH": true
+        },
+        "canonical_repair": true,
+        "passed": true
+      }
+    },
+    "v4-code-2051": {
+      "revision": "3f98dbd260d3a7d1807ffd6cdefcb0dc8e4a30f0",
+      "binary_sha256": "5fa1f1cbcbaf356a193bd934fb606d4f5db9bc42729521a5d300814e37e86831",
+      "prompt_file_sha256": "88d9ba889e1100364ceb2a94dae0e8a98d655280a25a950bc51462267723e93c",
+      "peak_gpu_mib": 12521.0,
+      "samples": [
+        {
+          "prompt_tokens": 2051,
+          "prefill_s": 1.135422782,
+          "ttft_s": 1.135444372,
+          "decode_s": 0.306368181,
+          "output_tokens": 4,
+          "filled_positions": 2054,
+          "capacity": 65536,
+          "free_end_bytes": 3545169920,
+          "progress_sync": false
+        },
+        {
+          "prompt_tokens": 2051,
+          "prefill_s": 1.132716309,
+          "ttft_s": 1.132736116,
+          "decode_s": 0.306398618,
+          "output_tokens": 4,
+          "filled_positions": 2054,
+          "capacity": 65536,
+          "free_end_bytes": 3545169920,
+          "progress_sync": false
+        },
+        {
+          "prompt_tokens": 2051,
+          "prefill_s": 1.133332704,
+          "ttft_s": 1.133342062,
+          "decode_s": 0.306366948,
+          "output_tokens": 4,
+          "filled_positions": 2054,
+          "capacity": 65536,
+          "free_end_bytes": 3545169920,
+          "progress_sync": false
+        }
+      ]
+    },
+    "v4-32768": {
+      "revision": "3f98dbd260d3a7d1807ffd6cdefcb0dc8e4a30f0",
+      "binary_sha256": "5fa1f1cbcbaf356a193bd934fb606d4f5db9bc42729521a5d300814e37e86831",
+      "prompt_file_sha256": "2bdc7585cfb4b1ccb986eb1d4c285332c13e2f8d5597511724d5dec67844bef1",
+      "peak_gpu_mib": 12521.0,
+      "samples": [
+        {
+          "prompt_tokens": 32768,
+          "prefill_s": 23.42532472,
+          "ttft_s": 23.42534658,
+          "decode_s": 0.317888064,
+          "output_tokens": 4,
+          "filled_positions": 32771,
+          "capacity": 65536,
+          "free_end_bytes": 3545169920,
+          "progress_sync": false
+        },
+        {
+          "prompt_tokens": 32768,
+          "prefill_s": 23.54958342,
+          "ttft_s": 23.54960365,
+          "decode_s": 0.317788297,
+          "output_tokens": 4,
+          "filled_positions": 32771,
+          "capacity": 65536,
+          "free_end_bytes": 3545169920,
+          "progress_sync": false
+        }
+      ]
+    },
+    "physical-v4-65536": {
+      "revision": "3f98dbd260d3a7d1807ffd6cdefcb0dc8e4a30f0",
+      "binary_sha256": "5fa1f1cbcbaf356a193bd934fb606d4f5db9bc42729521a5d300814e37e86831",
+      "prompt_file_sha256": "3564932a38e3486c50e59fb18d012f16f691caf0c8e07add07c34317f753e0b8",
+      "peak_gpu_mib": 12521.0,
+      "samples": [
+        {
+          "prompt_tokens": 64512,
+          "prefill_s": 57.43583377,
+          "ttft_s": 57.43585273,
+          "decode_s": 111.5645486,
+          "output_tokens": 1024,
+          "filled_positions": 65536,
+          "capacity": 65536,
+          "free_end_bytes": 3545169920,
+          "progress_sync": true
+        }
+      ],
+      "response_before_first_eos": {
+        "output_to_eos": 429,
+        "eos": true,
+        "answer": "{\"BRAMBLE\":17329,\"ORCHID\":84671,\"LARCH\":39581,\"fix\":\"return i % n\"}",
+        "retrieval": {
+          "BRAMBLE": true,
+          "ORCHID": true,
+          "LARCH": true
+        },
+        "canonical_repair": true,
+        "passed": true
+      }
+    }
+  },
+  "verification": [
+    "All 64 complete vocabulary logit vectors matched the protected-router parent byte for byte on the short coding input.",
+    "Independent chronological CPU local ring wrap and global relative-bias cutoff comparison passed. Compute Sanitizer memcheck reported zero errors in inkling-test-ring."
+  ]
+}
