@@ -47,6 +47,7 @@ struct Tokenizer::Impl {
   std::unordered_map<std::string, int> vocab, specials;
   std::unordered_map<uint64_t, Merge> merges;
   std::vector<std::string> pieces;
+  size_t max_piece = 0;
   std::array<int, 256> single{};
   Pcre regex{nullptr, pcre2_code_free};
   Impl(const std::filesystem::path& checkpoint) : pieces(200058) {
@@ -80,6 +81,7 @@ struct Tokenizer::Impl {
     for (auto& [word, id] : vocabulary) {
       auto raw = raw_bytes(word, reverse);
       int n = id.as_integer();
+      max_piece = std::max(max_piece, raw.size());
       pieces.at(n) = raw;
       vocab.emplace(std::move(raw), n);
     }
@@ -149,6 +151,7 @@ struct Tokenizer::Impl {
 };
 Tokenizer::Tokenizer(const std::filesystem::path& p) : impl(std::make_unique<Impl>(p)) {}
 Tokenizer::~Tokenizer() = default;
+size_t Tokenizer::max_piece_bytes() const { return impl->max_piece; }
 std::string_view Tokenizer::piece(int id) const { return impl->pieces.at(id); }
 std::vector<int> Tokenizer::encode(std::string_view text) const {
   if (text.size() > (16u << 20)) throw std::runtime_error("tokenizer input exceeds 16 MiB");

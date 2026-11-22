@@ -8,6 +8,7 @@
 #include <cmath>
 #include <stdexcept>
 
+#include "cuda/sampling/sampling.h"
 #include "operators.h"
 #include "session.h"
 
@@ -256,6 +257,28 @@ struct Session::Impl {
   Blas blas;
   Graph graphs[3];
   const DecodeStep* capture_step = nullptr;
+  // Preallocated sampling inputs and CUB scratch for the exact output vocabulary.
+  DeviceBuffer sampling_buffer;
+  float *adjusted = nullptr, *sorted_logits = nullptr;
+  double* cdf = nullptr;
+  uint32_t *token_ids = nullptr, *sorted_ids = nullptr, *mask = nullptr, *counts = nullptr, *selected = nullptr;
+  size_t cub_bytes = 0;
+  static constexpr size_t mask_words = (vocabulary + 31) / 32;
+  void initialize_sampling() {
+    auto bytes = gem16::internal::SamplingWorkspaceBytes(vocabulary, stream);
+    if (!bytes.ok()) throw std::runtime_error(bytes.status().message());
+    cub_bytes = (bytes.value() + 255) & ~size_t(255);
+    sampling_buffer.allocate(cub_bytes + sizeof(double) * vocabulary +
+                             sizeof(uint32_t) * (5 * vocabulary + mask_words + 1));
+    cdf = reinterpret_cast<double*>(sampling_buffer.data + cub_bytes);
+    adjusted = reinterpret_cast<float*>(cdf + vocabulary);
+    sorted_logits = adjusted + vocabulary;
+    token_ids = reinterpret_cast<uint32_t*>(sorted_logits + vocabulary);
+    sorted_ids = token_ids + vocabulary;
+    counts = sorted_ids + vocabulary;
+    mask = counts + vocabulary;
+    selected = mask + mask_words;
+  }
   void copy_hidden(float* dst, const float* src) {
     check_cuda(cudaMemcpyAsync(dst, src, H * sizeof(float), cudaMemcpyDeviceToDevice, stream));
   }
@@ -488,12 +511,18 @@ struct Session::Impl {
     trace_ready = false;
   }
 };
-Session::Session(Checkpoint& model, int capacity) : impl(std::make_unique<Impl>(model, capacity)) {
+Session::Session(Checkpoint& model, int capacity, bool enable_sampling)
+    : impl(std::make_unique<Impl>(model, capacity)) {
   // Prime the fixed CUDA/cuBLAS dispatch before exposing a request-ready session.
   const int warm = 0;
   impl->chunk(std::span(&warm, 1), true);
   check_cuda(cudaDeviceSynchronize());
   impl->capture_graphs();
+  if (enable_sampling) {
+    impl->initialize_sampling();
+    check_cuda(cudaMemsetAsync(impl->counts, 0, (vocabulary + Impl::mask_words) * sizeof(uint32_t), impl->stream));
+    sample(gem16::SamplingOptions{.enabled = true}, 0);
+  }
   size_t total;
   check_cuda(cudaMemGetInfo(&impl->free_when_ready, &total));
   if (impl->free_when_ready < Plan::desktop_reserve)
@@ -508,25 +537,38 @@ StartupMemory Session::startup_memory() const {
 void Session::reset() {
   if (impl->failed) throw std::runtime_error("failed CUDA session must be recreated");
   // Reads always intersect the new request's length, including the three conv taps.
+  if (impl->counts)
+    check_cuda(cudaMemsetAsync(impl->counts, 0, (vocabulary + Impl::mask_words) * sizeof(uint32_t), impl->stream));
   impl->position = 0;
   impl->trace_ready = false;
 }
-void Session::prefill(std::span<const int> ids) {
+void Session::prefill(std::span<const int> ids) { prefill_interruptible(ids, nullptr, nullptr); }
+bool Session::prefill_interruptible(std::span<const int> ids, bool (*cancel)(const void*), const void* context) {
   if (impl->failed) throw std::runtime_error("failed CUDA session must be recreated");
   if (ids.empty() || ids.size() > size_t(impl->plan.capacity - impl->position))
     throw std::runtime_error("invalid prompt length or session capacity exceeded");
   for (int id : ids)
     if (id < 0 || id >= vocabulary) throw std::runtime_error("invalid Inkling token ID");
   try {
+    if (cancel && cancel(context)) {
+      reset();
+      return false;
+    }
     if (ids.size() == 1 && !impl->trace) {
       impl->decode(ids[0]);
-      return;
+      return true;
     }
     while (!ids.empty()) {
+      if (cancel && cancel(context)) {
+        reset();
+        return false;
+      }
       auto n = std::min(ids.size(), size_t(prefill_rows));
       impl->chunk(ids.first(n), n == ids.size());
       ids = ids.subspan(n);
+      if (cancel) check_cuda(cudaStreamSynchronize(impl->stream));
     }
+    return true;
   } catch (...) {
     impl->failed = true;
     throw;
@@ -539,6 +581,27 @@ int Session::next_id() const {
   if (status != cudaSuccess) {
     impl->failed = true;
     check_cuda(status);
+  }
+  return *impl->host_id;
+}
+int Session::sample(const gem16::SamplingOptions& opts, uint64_t step) {
+  if (!opts.enabled) return next_id();
+  if (impl->failed || !impl->position || !impl->counts) throw std::runtime_error("sampling session unavailable");
+  if (opts.repetition_penalty != 1.f) throw std::invalid_argument("Inkling repetition penalty is unsupported");
+  auto launched = gem16::internal::LaunchSampleTokenFromLogits(
+      impl->w->logits, impl->sorted_logits, impl->adjusted, impl->cdf, impl->token_ids, impl->sorted_ids, impl->mask,
+      nullptr, 0, vocabulary, opts, step, nullptr, impl->selected, impl->sampling_buffer.data, impl->cub_bytes,
+      impl->stream, {.counts = impl->counts});
+  if (!launched.ok()) {
+    impl->failed = true;
+    throw std::runtime_error(launched.message());
+  }
+  try {
+    check_cuda(cudaMemcpyAsync(impl->host_id, impl->selected, sizeof(int), cudaMemcpyDeviceToHost, impl->stream));
+    check_cuda(cudaStreamSynchronize(impl->stream));
+  } catch (...) {
+    impl->failed = true;
+    throw;
   }
   return *impl->host_id;
 }

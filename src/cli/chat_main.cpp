@@ -1,3 +1,6 @@
+#ifdef GEM16_ENABLE_INKLING
+#include "product.h"
+#endif
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
@@ -75,6 +78,9 @@ void WriteTokenIds(std::span<const std::uint32_t> token_ids) {
 }
 
 void PrintUsage() {
+#ifdef GEM16_ENABLE_INKLING
+  std::cout << "Experimental Inkling text: gem16-chat --profile inkling2-mini-k3 --model PATH [--max-context N] [--greedy]\n";
+#endif
   std::cout
       << "Usage:\n"
       << "  gem16-chat --model <checkpoint> [--max-tokens N] [--max-context N]\n"
@@ -830,6 +836,9 @@ gem16::Result<TurnOutput> RunTurn(
 }  // namespace
 
 int ChatMain(int argc, char** argv) {
+#ifdef GEM16_ENABLE_INKLING
+  if (inkling::selected(argc, argv)) return inkling::chat_main(argc, argv);
+#endif
   if (argc == 2 &&
       (std::string_view(argv[1]) == "--help" ||
        std::string_view(argv[1]) == "-h")) {

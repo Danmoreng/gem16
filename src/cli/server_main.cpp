@@ -1,3 +1,6 @@
+#ifdef GEM16_ENABLE_INKLING
+#include "product.h"
+#endif
 #include <algorithm>
 #include <atomic>
 #include <charconv>
@@ -123,6 +126,9 @@ struct Options {
 };
 
 void PrintUsage() {
+#ifdef GEM16_ENABLE_INKLING
+  std::cout << "Experimental Inkling text: gem16-server --profile inkling2-mini-k3 --model PATH [--max-context N] [--greedy]\n";
+#endif
   std::cout
       << "Usage: gem16-server --model <checkpoint> [options]\n"
       << "  --model-name <id>       Served OpenAI model id (default: gem16)\n"
@@ -1079,6 +1085,9 @@ void HandleCancelResponse(ServerState& state, std::string_view response_id,
 }
 
 int ServerMain(int argc, char** argv) {
+#ifdef GEM16_ENABLE_INKLING
+  if (inkling::selected(argc, argv)) return inkling::server_main(argc, argv);
+#endif
 #if defined(GEM16_SERVER_TEST_FAULTS)
   std::cerr << "WARNING: lifecycle fault-injection test executable; not a product server\n";
 #endif

@@ -55,6 +55,9 @@ struct OpenAiResponsesRequest {
 [[nodiscard]] std::string ChatCompletionJson(
     const OpenAiResponseIdentity& identity,
     const ChatGenerationResponse& response);
+[[nodiscard]] std::string ChatCompletionJson(
+    const OpenAiResponseIdentity& identity,
+    const ChatGenerationResponse& response, bool include_reasoning);
 [[nodiscard]] std::string ChatCompletionChunkJson(
     const OpenAiResponseIdentity& identity, std::string_view delta_json,
     std::optional<GenerationFinishReason> finish_reason = std::nullopt,

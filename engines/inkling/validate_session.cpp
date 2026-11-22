@@ -68,6 +68,52 @@ void require_rejection(F operation) {
   }
   throw std::logic_error("invalid session operation was accepted");
 }
+void check_sampling(Checkpoint& model) {
+  Session session(model, 128, true);
+  const int ids[] = {371, 151451, 149879, 151194, 149884, 152717, 13, 371};
+  std::vector<float> before(vocabulary), after(vocabulary);
+  session.prefill(ids);
+  int greedy = session.next_id();
+  check_cuda(cudaMemcpy(before.data(), session.logits(), before.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  gem16::SamplingOptions options{.enabled = true, .top_k = 1, .seed = 372};
+  allocations.store(0);
+  count_allocations = true;
+  int top = session.sample(options, 0);
+  count_allocations = false;
+  if (top != greedy || allocations.load()) throw std::runtime_error("top-k=1 or allocation boundary failed");
+  check_cuda(cudaMemcpy(after.data(), session.logits(), after.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  if (!same_bits(before, after)) throw std::runtime_error("sampling changed source logits");
+  options.top_k = 0;
+  options.top_p = .9f;
+  options.penalties = {.frequency = .3f, .presence = .2f};
+  std::array<int, 8> baseline{};
+  for (int pass = 0; pass < 2; ++pass) {
+    session.reset();
+    session.prefill(ids);
+    for (size_t i = 0; i < baseline.size(); ++i) {
+      int id = session.sample(options, i);
+      if (id < 0 || id >= vocabulary || (pass && id != baseline[i]))
+        throw std::runtime_error("seeded sampling or reset failed");
+      baseline[i] = id;
+      session.prefill(std::span(&id, 1));
+    }
+  }
+  session.reset();
+  std::array<int, 70> long_ids{};
+  int polls = 0;
+  struct Abort {
+    int* count;
+  };
+  Abort cancel{&polls};
+  bool completed = session.prefill_interruptible(
+      long_ids, [](const void* p) { return ++*static_cast<const Abort*>(p)->count >= 3; }, &cancel);
+  if (completed) throw std::runtime_error("prefill cancellation was ignored");
+  require_rejection([&] { session.next_id(); });
+  session.prefill(ids);
+  if (session.next_id() != greedy) throw std::runtime_error("cancelled prefix survived reset");
+  std::cout
+      << "top_k_1=greedy source_logits=unchanged sampled_new_calls=0 seeded_reset=identical prefill_cancel=reset\n";
+}
 // Exercise each graph on both sides of its length boundary against eager dispatch.
 void check_graphs(Checkpoint& model) {
   constexpr int stops[] = {1022, 1023, 1024, 1025, 2046, 2047, 2048, 2049};
@@ -133,6 +179,10 @@ int main(int argc, char** argv) try {
   if (argc != 3 && argc != 4)
     throw std::runtime_error("usage: inkling-validate-session CHECKPOINT FIXTURES [--profile] or CHECKPOINT --wrap");
   Checkpoint model(argv[1]);
+  if (argc == 3 && std::string_view(argv[2]) == "--sampling") {
+    check_sampling(model);
+    return 0;
+  }
   if (argc == 3 && std::string_view(argv[2]) == "--graphs") {
     check_graphs(model);
     return 0;

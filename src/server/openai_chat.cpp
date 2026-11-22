@@ -1181,6 +1181,11 @@ Result<OpenAiResponsesRequest> ParseResponsesRequest(
 
 std::string ChatCompletionJson(const OpenAiResponseIdentity& identity,
                                const ChatGenerationResponse& response) {
+  return ChatCompletionJson(identity, response, false);
+}
+
+std::string ChatCompletionJson(const OpenAiResponseIdentity& identity,
+                               const ChatGenerationResponse& response, bool include_reasoning) {
   std::string output = "{\"id\":" + json::Quote(identity.id) +
                        ",\"object\":\"chat.completion\",\"created\":" +
                        std::to_string(identity.created) + ",\"model\":" +
@@ -1190,6 +1195,10 @@ std::string ChatCompletionJson(const OpenAiResponseIdentity& identity,
     output.append("null");
   } else {
     output.append(json::Quote(response.assistant_text));
+  }
+  if (include_reasoning && !response.reasoning_text.empty()) {
+    output.append(",\"reasoning_content\":");
+    output.append(json::Quote(response.reasoning_text));
   }
   if (!response.tool_calls.empty()) {
     output.append(",\"tool_calls\":[");
