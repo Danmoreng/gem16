@@ -138,18 +138,29 @@ __global__ void quantize(const float* x, int width, const float* peaks, bool nv,
 }
 // Reconstruct one 128 by 128 tile in shared memory, round at the same
 // BF16 weight boundary as compact.py, then consume it in this same CTA.
-__device__ __forceinline__ void restore_tile(float* tile, const std::byte* codes, int inputs, int ib, int ob,
+__device__ __forceinline__ void restore_tile(float* tile, const std::byte* codes, int ib, int ob,
                                              const half* suh, const half* svh, float factor) {
   auto fixed = reinterpret_cast<int32_t*>(tile);
   int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-  for (int column = warp; column < 128; column += 8) {
-    // Every Mul1 codebook entry is an exact multiple of 2^-17.
-    // One 128-entry column sum fits int32, including its worst-case signs.
-    int a[4];
-    for (int j = 0; j < 4; ++j) {
-      half weight = DecodeWeight<3>(codes, 0, inputs, 2304, ib + lane * 4 + j, ob + column);
-      a[j] = __float2int_rn(__half2float(weight) * 0x1p17f);
+  // A warp owns 16 output columns and loads each 16x16 packed tile exactly once.
+  // In the tensor-core swizzle each adjacent pair covers two input features.
+  for (int tile_row = 0; tile_row < 8; ++tile_row) {
+    const size_t index = size_t(ib / 16 + tile_row) * (2304 / 16) + ob / 16 + warp;
+    auto words = reinterpret_cast<const uint32_t*>(codes) + index * 24;
+    uint32_t word = lane < 24 ? words[lane] : 0;
+#pragma unroll
+    for (unsigned j = 0; j < 8; j += 2) {
+      auto pair = __half22float2(DecodeAdjacentStates<3>(word, lane * 8 + j));
+      int row = tile_row * 16 + (lane % 4) * 2 + (j & 2 ? 8 : 0);
+      int col = warp * 16 + lane / 4 + (j & 4 ? 8 : 0);
+      fixed[row * 129 + col] = __float2int_rn(pair.x * 0x1p17f);
+      fixed[(row + 1) * 129 + col] = __float2int_rn(pair.y * 0x1p17f);
     }
+  }
+  __syncwarp();
+  for (int column = warp * 16; column < (warp + 1) * 16; ++column) {
+    int a[4];
+    for (int j = 0; j < 4; ++j) a[j] = fixed[(lane * 4 + j) * 129 + column];
     H128Butterfly(a);
     for (int j = 0; j < 4; ++j) fixed[(lane * 4 + j) * 129 + column] = a[j];
   }
@@ -171,7 +182,15 @@ __device__ __forceinline__ void restore_tile(float* tile, const std::byte* codes
         int c = lane * 4 + j;
         // The product of two binary16 scales is exact in binary32.
         float sidecars = row_scale * __half2float(svh[ob + c]) * 0x1p-24f;
-        float restored = float(double(column_sums[j]) * double(sidecars));
+        // Scale an integer by the exact FP32 sidecar significand. The
+        // magnitude fits in 55 bits. Scaling by its
+        // power of two after RN conversion introduces no second rounding.
+        unsigned bits = __float_as_uint(sidecars);
+        int significand = int((bits & 0x7fffffU) | 0x800000U);
+        if (bits >> 31) significand = -significand;
+        float power = __uint_as_float((((bits >> 23) & 255U) - 23U) << 23);
+        float restored = sidecars == 0 ? sidecars * float(column_sums[j])
+                                       : __ll2float_rn(static_cast<long long>(column_sums[j]) * significand) * power;
         tile[row * 129 + c] = factor != 0 ? bf(restored * __frcp_rn(factor)) : 0;
       }
     } else {
@@ -242,7 +261,7 @@ __global__ void k3_tile(K3 w, int inputs, RoutedWork* work, size_t stride, const
   int ob = blockIdx.x * 128, col = threadIdx.x % 128;
   float accum[Rows][8]{};
   for (int ib = 0; ib < inputs; ib += 128) {
-    restore_tile(tile, codes, inputs, ib, ob, suh, svh, factor);
+    restore_tile(tile, codes, ib, ob, suh, svh, factor);
 #pragma unroll
     for (int row = 0; row < Rows; ++row) {
       if (row >= count) break;
