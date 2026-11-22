@@ -191,21 +191,28 @@ struct Layer {
 struct Banks {
   float history[5][H], pre[H], previous[2][H];
 };
-struct Work {
+// Row-private activations survive a visit boundary. The cuBLAS workspace,
+// scores, trace and vocabulary projection are shared across the prompt.
+struct Frame {
   RoutedWork moe;
+  float h[H], residual[H], sub[H], input[4][H], msg[4][H];
+  float q[3072], k[1024], v[1024], relative[384], sinks[24], gate[3072];
+};
+struct Work {
   alignas(256) char blas_workspace[1 << 20];
-  float dot_parts[6 * 9], probabilities[24], normalized[6][H], h[H], residual[H], sub[H], input[4][H], msg[4][H];
-  float concat[2 * H], rank[64], forget[H], gain[H];
-  float q[3072], k[1024], v[1024], relative[384], sinks[24], gate[3072], attended[3072], dyn[32];
+  ExpertRoutes routes;
+  float dot_parts[6 * 9], probabilities[24], normalized[6][H];
+  float concat[2 * H], rank[64], forget[H], gain[H], attended[3072], dyn[32];
   float trace[48][H], logits[vocabulary];
   int next;
 };
-static_assert(sizeof(Banks) == Plan::bank_bytes);
+static_assert(sizeof(Banks) == Plan::bank_per_row);
 static_assert(sizeof(Work) <= 8U << 20);
 void copy_hidden(float* dst, const float* src) {
   check_cuda(cudaMemcpyAsync(dst, src, H * sizeof(float), cudaMemcpyDeviceToDevice));
 }
 }  // namespace
+size_t prefill_frame_bytes(int capacity) { return sizeof(Frame) * std::min(prefill_rows, capacity); }
 struct Session::Impl {
   Resident resident;
   const Plan& plan;
@@ -220,6 +227,7 @@ struct Session::Impl {
   const float* final_query;
   std::byte* cache;
   BFloat* conv;
+  Frame* frames;
   Banks* banks;
   Work* w;
   float* scores;
@@ -241,8 +249,9 @@ struct Session::Impl {
     size_t workspace_offset = p.cache_bytes + p.conv_bytes + p.bank_bytes;
     size_t padding = (-workspace_offset) & 255;
     w = reinterpret_cast<Work*>(cache + workspace_offset + padding);
-    scores = reinterpret_cast<float*>(w + 1);
-    if (padding + sizeof(Work) + size_t(capacity) * 24 * sizeof(float) > p.work_bytes)
+    frames = reinterpret_cast<Frame*>(w + 1);
+    scores = reinterpret_cast<float*>(frames + std::min(prefill_rows, capacity));
+    if (padding + sizeof(Work) + prefill_frame_bytes(capacity) + size_t(capacity) * 24 * sizeof(float) > p.work_bytes)
       throw std::runtime_error("attention workspace too small");
     initialize_operators();
     check_blas(cublasSetWorkspace(blas.handle, w->blas_workspace, sizeof(w->blas_workspace)));
@@ -277,108 +286,136 @@ struct Session::Impl {
     project(control.gain, w->rank, w->gain, false);
     gate_mix<<<18, 128>>>(input, msg, w->forget, w->gain);
   }
-  void attention(const Visit& visit, int index, const Layer& layer) {
+  void project_attention(const Layer& layer, int rows) {
+    auto f = frames;
+    project(layer.q, f->input[0], f->q, true, rows, sizeof(Frame));
+    project(layer.rel, f->input[0], f->relative, true, rows, sizeof(Frame));
+    project(layer.sink, f->input[0], f->sinks, true, rows, sizeof(Frame));
+    project(layer.gate, f->input[0], f->gate, true, rows, sizeof(Frame));
+    project(layer.k, f->input[1], f->k, true, rows, sizeof(Frame));
+    project(layer.v, f->input[2], f->v, true, rows, sizeof(Frame));
+  }
+  void attention(const Visit& visit, int index, const Layer& layer, Frame* f, int pos) {
     const bool full = visit.layer % 6 == 5;
     auto hist = conv + index * 3 * (2 * 1024 + 2 * H);
-    project(layer.q, w->input[0], w->q);
-    project(layer.rel, w->input[0], w->relative);
-    project(layer.sink, w->input[0], w->sinks);
-    project(layer.gate, w->input[0], w->gate);
-    float tau = full ? 1.f + .1f * std::log(std::max(1.f, (position + 1) / 8192.f)) : 1.f;
-    head_norm<<<24, 128>>>(w->q, layer.qclip, 128, 22.627416998f, tau);
-    head_norm<<<24, 128>>>(w->relative, layer.rclip, 16, 8.f, tau);
-    project(layer.k, w->input[1], w->k);
-    project(layer.v, w->input[2], w->v);
-    if (full) project(layer.kdyn, w->input[1], w->dyn);
-    short_conv<<<8, 128>>>(w->k, hist, 1024, position, layer.kn, full ? w->dyn : nullptr);
-    if (full) project(layer.vdyn, w->input[2], w->dyn);
-    short_conv<<<8, 128>>>(w->v, hist + 3 * 1024, 1024, position, layer.vn, full ? w->dyn : nullptr);
-    head_norm<<<8, 128>>>(w->k, nullptr, 128, 22.627416998f, 1.f);
-    head_norm<<<8, 128>>>(w->v, nullptr, 128, 0.f, 1.f);
+    float tau = full ? 1.f + .1f * std::log(std::max(1.f, (pos + 1) / 8192.f)) : 1.f;
+    head_norm<<<24, 128>>>(f->q, layer.qclip, 128, 22.627416998f, tau);
+    head_norm<<<24, 128>>>(f->relative, layer.rclip, 16, 8.f, tau);
+    if (full) project(layer.kdyn, f->input[1], w->dyn);
+    short_conv<<<8, 128>>>(f->k, hist, 1024, pos, layer.kn, full ? w->dyn : nullptr);
+    if (full) project(layer.vdyn, f->input[2], w->dyn);
+    short_conv<<<8, 128>>>(f->v, hist + 3 * 1024, 1024, pos, layer.vn, full ? w->dyn : nullptr);
+    head_norm<<<8, 128>>>(f->k, nullptr, 128, 22.627416998f, 1.f);
+    head_norm<<<8, 128>>>(f->v, nullptr, 128, 0.f, 1.f);
     auto rows = reinterpret_cast<KvRow*>(cache + visit.cache_offset);
-    int count = std::min(position + 1, visit.slots);
-    write_kv<<<dim3(16, 2), 64>>>(rows + position % visit.slots, w->k, w->v);
-    attention_scores<<<dim3((count + 7) / 8, 24), 256>>>(rows, visit.slots, position, count, w->q, w->relative,
+    int count = std::min(pos + 1, visit.slots);
+    write_kv<<<dim3(16, 2), 64>>>(rows + pos % visit.slots, f->k, f->v);
+    attention_scores<<<dim3((count + 7) / 8, 24), 256>>>(rows, visit.slots, pos, count, f->q, f->relative,
                                                          layer.rel_table, scores);
     const int softmax_threads = count < 1024 ? 32 : 256;
-    attention_softmax<<<24, softmax_threads>>>(scores, w->sinks, count);
-    attention_values<<<24, 128>>>(rows, visit.slots, position, count, scores, w->gate, w->attended);
-    project(layer.out, w->attended, w->sub);
-    short_conv<<<18, 128>>>(w->sub, hist + 6 * 1024, H, position, layer.post_attn, nullptr);
+    attention_softmax<<<24, softmax_threads>>>(scores, f->sinks, count);
+    attention_values<<<24, 128>>>(rows, visit.slots, pos, count, scores, f->gate, w->attended);
+    project(layer.out, w->attended, f->sub);
+    short_conv<<<18, 128>>>(f->sub, hist + 6 * 1024, H, pos, layer.post_attn, nullptr);
   }
-  void token(int id, bool output) {
-    embed<<<18, 128>>>(embedding, id, w->h);
-    rms<<<1, 512>>>(w->h, embed_norm, w->h, true);
+  void prepare_visit(int index, const Layer& layer, Frame* f, int depth) {
+    auto bank = banks + (f - frames);
+    if (index == 6) copy_hidden(bank->pre, f->h);
+    if (index == 18 || index == 30) {
+      copy_hidden(bank->previous[0], bank->history[2]);
+      copy_hidden(bank->previous[1], f->h);
+      copy_hidden(f->h, bank->pre);
+    }
+    bool messages = index >= 18 && index < 42;
+    bool full = plan.visits[index].layer % 6 == 5;
+    Stack stack{};
+    for (int j = 0; j < depth; ++j) stack.states[stack.count++] = bank->history[j];
+    stack.states[stack.count++] = f->h;
+    if (layer.query)
+      read_bank(stack, layer.query, f->input[0], full ? 3 : 1);
+    else
+      copy_hidden(f->input[0], f->h);
+    if (!full) {
+      copy_hidden(f->input[1], f->input[0]);
+      copy_hidden(f->input[2], f->input[0]);
+    }
+    if (messages) {
+      // The checkpoint holds consecutive query/MLP and key/value pairs.
+      // Read both pairs in place and move only the retrieved activation.
+      Stack previous{{bank->previous[0], bank->previous[1]}, 2};
+      read_bank(previous, layer.query_mlp_messages, f->msg[0], 2);
+      copy_hidden(f->msg[3], f->msg[1]);
+      read_bank(previous, layer.kv_messages, f->msg[1], 2);
+    }
+    for (int j = 0; j < 3; ++j) {
+      if (messages) mix(layer.control[j], f->input[j], f->msg[j]);
+      rms<<<1, 512>>>(f->input[j], layer.norms[j], f->input[j], true);
+    }
+  }
+  void prepare_mlp(const Visit& visit, int index, const Layer& layer, Frame* f, int depth) {
+    auto bank = banks + (f - frames);
+    bool messages = index >= 18 && index < 42;
+    bool boundary = visit.layer % 6 == 0;
+    if (boundary) copy_hidden(bank->history[depth++], f->h);
+    residual<<<18, 128>>>(boundary ? nullptr : f->h, f->sub, f->residual, false);
+    Stack stack{};
+    stack.count = depth;
+    for (int j = 0; j < depth; ++j) stack.states[j] = bank->history[j];
+    stack.states[stack.count++] = f->residual;
+    read_bank(stack, layer.mlp_query, f->input[3]);
+    if (messages) mix(layer.control[3], f->input[3], f->msg[3]);
+    rms<<<1, 512>>>(f->input[3], layer.mlp_norm, f->input[3], true);
+  }
+  void finish_visit(int index, const Layer& layer, Frame* f, int pos, bool record) {
+    auto hist = conv + index * 3 * (2 * 1024 + 2 * H) + 3 * (2 * 1024 + H);
+    short_conv<<<18, 128>>>(f->sub, hist, H, pos, layer.post_mlp, nullptr);
+    residual<<<18, 128>>>(f->residual, f->sub, f->h, true);
+    if (record) copy_hidden(w->trace[index], f->h);
+  }
+  void output_head(Frame* f, int depth) {
+    auto bank = banks + (f - frames);
+    Stack stack{};
+    for (int i = 0; i < depth; ++i) stack.states[stack.count++] = bank->history[i];
+    stack.states[stack.count++] = f->h;
+    read_bank(stack, final_query, f->sub);
+    rms<<<1, 512>>>(f->sub, final_norm, f->input[0], true);
+    project(head, f->input[0], w->logits);
+    cap_logits<<<(vocabulary + 255) / 256, 256>>>(w->logits);
+    argmax<<<1, 256>>>(w->logits, &w->next);
+  }
+  void chunk(std::span<const int> ids, bool output) {
+    const int rows = static_cast<int>(ids.size());
+    for (int row = 0; row < rows; ++row) {
+      embed<<<18, 128>>>(embedding, ids[row], frames[row].h);
+      rms<<<1, 512>>>(frames[row].h, embed_norm, frames[row].h, true);
+    }
     int depth = 0;
     for (int index = 0; index < 48; ++index) {
-      const auto visit = plan.visits[index];
-      const Layer& layer = layers[visit.layer];
-      if (index == 6) copy_hidden(banks->pre, w->h);
-      if (index == 18 || index == 30) {
-        copy_hidden(banks->previous[0], banks->history[2]);
-        copy_hidden(banks->previous[1], w->h);
-        copy_hidden(w->h, banks->pre);
-        depth = 1;
+      const auto& visit = plan.visits[index];
+      const auto& layer = layers[visit.layer];
+      if (index == 18 || index == 30) depth = 1;
+      for (int row = 0; row < rows; ++row) prepare_visit(index, layer, frames + row, depth);
+      project_attention(layer, rows);
+      // Chronological updates keep each visit's K/V ring and short convolutions causal.
+      for (int row = 0; row < rows; ++row) {
+        attention(visit, index, layer, frames + row, position + row);
+        prepare_mlp(visit, index, layer, frames + row, depth);
       }
-      bool messages = index >= 18 && index < 42;
-      bool full = visit.layer % 6 == 5;
-      Stack stack{};
-      for (int j = 0; j < depth; ++j) stack.states[stack.count++] = banks->history[j];
-      stack.states[stack.count++] = w->h;
-      if (layer.query)
-        read_bank(stack, layer.query, w->input[0], full ? 3 : 1);
-      else
-        copy_hidden(w->input[0], w->h);
-      if (!full) {
-        copy_hidden(w->input[1], w->input[0]);
-        copy_hidden(w->input[2], w->input[0]);
-      }
-      if (messages) {
-        // The checkpoint holds consecutive query/MLP and key/value pairs.
-        // Read both pairs in place and move only the retrieved activation.
-        Stack previous{{banks->previous[0], banks->previous[1]}, 2};
-        read_bank(previous, layer.query_mlp_messages, w->msg[0], 2);
-        copy_hidden(w->msg[3], w->msg[1]);
-        read_bank(previous, layer.kv_messages, w->msg[1], 2);
-      }
-      for (int j = 0; j < 3; ++j) {
-        if (messages) mix(layer.control[j], w->input[j], w->msg[j]);
-        rms<<<1, 512>>>(w->input[j], layer.norms[j], w->input[j], true);
-      }
-      attention(visit, index, layer);
-      bool boundary = visit.layer % 6 == 0;
-      if (boundary) copy_hidden(banks->history[depth++], w->h);
-      residual<<<18, 128>>>(boundary ? nullptr : w->h, w->sub, w->residual, false);
-      stack.count = depth;
-      for (int j = 0; j < depth; ++j) stack.states[j] = banks->history[j];
-      stack.states[stack.count++] = w->residual;
-      read_bank(stack, layer.mlp_query, w->input[3]);
-      if (messages) mix(layer.control[3], w->input[3], w->msg[3]);
-      rms<<<1, 512>>>(w->input[3], layer.mlp_norm, w->input[3], true);
-      routed(layer.moe, w->input[3], &w->moe, w->sub);
-      auto hist = conv + index * 3 * (2 * 1024 + 2 * H) + 3 * (2 * 1024 + H);
-      short_conv<<<18, 128>>>(w->sub, hist, H, position, layer.post_mlp, nullptr);
-      residual<<<18, 128>>>(w->residual, w->sub, w->h, true);
-      if (trace && output) copy_hidden(w->trace[index], w->h);
+      if (visit.layer % 6 == 0) ++depth;
+      routed_batch(layer.moe, frames->input[3], &frames->moe, frames->sub, rows, sizeof(Frame), &w->routes);
+      for (int row = 0; row < rows; ++row)
+        finish_visit(index, layer, frames + row, position + row, trace && output && row == rows - 1);
     }
-    if (output) {
-      Stack stack{};
-      for (int i = 0; i < depth; ++i) stack.states[stack.count++] = banks->history[i];
-      stack.states[stack.count++] = w->h;
-      read_bank(stack, final_query, w->sub);
-      rms<<<1, 512>>>(w->sub, final_norm, w->input[0], true);
-      project(head, w->input[0], w->logits);
-      cap_logits<<<(vocabulary + 255) / 256, 256>>>(w->logits);
-      argmax<<<1, 256>>>(w->logits, &w->next);
-    }
+    if (output) output_head(frames + rows - 1, depth);
     check_cuda(cudaGetLastError());
-    ++position;
+    position += rows;
     trace_ready = trace && output;
   }
 };
 Session::Session(Checkpoint& model, int capacity) : impl(std::make_unique<Impl>(model, capacity)) {
   // Prime the fixed CUDA/cuBLAS dispatch before exposing a request-ready session.
-  impl->token(0, true);
+  const int warm = 0;
+  impl->chunk(std::span(&warm, 1), true);
   check_cuda(cudaDeviceSynchronize());
   size_t total;
   check_cuda(cudaMemGetInfo(&impl->free_when_ready, &total));
@@ -404,7 +441,11 @@ void Session::prefill(std::span<const int> ids) {
   for (int id : ids)
     if (id < 0 || id >= vocabulary) throw std::runtime_error("invalid Inkling token ID");
   try {
-    for (size_t i = 0; i < ids.size(); ++i) impl->token(ids[i], i + 1 == ids.size());
+    while (!ids.empty()) {
+      auto n = std::min(ids.size(), size_t(prefill_rows));
+      impl->chunk(ids.first(n), n == ids.size());
+      ids = ids.subspan(n);
+    }
   } catch (...) {
     impl->failed = true;
     throw;

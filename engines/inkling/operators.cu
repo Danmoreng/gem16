@@ -24,7 +24,14 @@ using gem16::StatusCode;
 
 __device__ float bf(float v) { return float(__float2bfloat16_rn(v)); }
 __device__ float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
-__global__ void project_kernel(Matrix w, const float* x, float* y, bool round_output, int lanes) {
+template <class T>
+__device__ T* batch_row(T* ptr, int row, size_t stride) {
+  using Byte = std::conditional_t<std::is_const_v<T>, const char, char>;
+  return reinterpret_cast<T*>(reinterpret_cast<Byte*>(ptr) + row * stride);
+}
+__global__ void project_kernel(Matrix w, const float* x, float* y, bool round_output, int lanes, size_t stride) {
+  x = batch_row(x, blockIdx.y, stride);
+  y = batch_row(y, blockIdx.y, stride);
   int row = (blockIdx.x * blockDim.x + threadIdx.x) / lanes;
   if (row >= w.rows) return;
   auto start = size_t(row) * w.cols;
@@ -51,7 +58,8 @@ __global__ void project_kernel(Matrix w, const float* x, float* y, bool round_ou
   for (int n = lanes / 2; n; n /= 2) sum += __shfl_down_sync(__activemask(), sum, n, lanes);
   if (!lane) y[row] = round_output ? bf(sum) : sum;
 }
-__global__ void choose(RoutedWork* work, const float* bias) {
+__global__ void choose(RoutedWork* work, const float* bias, size_t stride) {
+  work = batch_row(work, blockIdx.x, stride);
   // Only the selection includes the additive bias. IDs break exact ties deterministically.
   float selection[128];
   for (int i = 0; i < 128; ++i) {
@@ -86,7 +94,9 @@ __device__ float e2m1(float value) {
   constexpr float table[] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
   return copysignf(table[code], value);
 }
-__global__ void row_peak(const float* x, int width, float* peaks) {
+__global__ void row_peak(const float* x, int width, float* peaks, size_t stride) {
+  x = batch_row(x, blockIdx.z, stride);
+  peaks = batch_row(peaks, blockIdx.z, stride);
   __shared__ float v[128];
   int t = threadIdx.x;
   float m = 0;
@@ -98,7 +108,10 @@ __global__ void row_peak(const float* x, int width, float* peaks) {
   }
   if (t == 0) peaks[blockIdx.x] = v[0];
 }
-__global__ void quantize(const float* x, int width, const float* peaks, bool nv, float* out) {
+__global__ void quantize(const float* x, int width, const float* peaks, bool nv, float* out, size_t stride) {
+  x = batch_row(x, blockIdx.z, stride);
+  peaks = batch_row(peaks, blockIdx.z, stride);
+  out = batch_row(out, blockIdx.z, stride);
   int lane = threadIdx.x, group = nv ? 16 : 32;
   // A full warp participates even for a 16-value NVFP4 group.
   int at = blockIdx.y * width + blockIdx.x * group + lane % group;
@@ -125,60 +138,117 @@ __global__ void quantize(const float* x, int width, const float* peaks, bool nv,
 }
 // Reconstruct one 128 by 128 tile in shared memory, round at the same
 // BF16 weight boundary as compact.py, then consume it in this same CTA.
-__global__ void k3_tile(K3 w, int inputs, const float* x, const int* ids, float* partial, bool down) {
-  extern __shared__ float tile[];
+__device__ __forceinline__ void restore_tile(float* tile, const std::byte* codes, int inputs, int ib, int ob,
+                                             const half* suh, const half* svh, float factor) {
   auto fixed = reinterpret_cast<int32_t*>(tile);
-  int slot = blockIdx.z, expert = ids[slot], ob = blockIdx.x * 128;
+  int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  for (int column = warp; column < 128; column += 8) {
+    // Every Mul1 codebook entry is an exact multiple of 2^-17.
+    // One 128-entry column sum fits int32, including its worst-case signs.
+    int a[4];
+    for (int j = 0; j < 4; ++j) {
+      half weight = DecodeWeight<3>(codes, 0, inputs, 2304, ib + lane * 4 + j, ob + column);
+      a[j] = __float2int_rn(__half2float(weight) * 0x1p17f);
+    }
+    H128Butterfly(a);
+    for (int j = 0; j < 4; ++j) fixed[(lane * 4 + j) * 129 + column] = a[j];
+  }
+  __syncthreads();
+  for (int row = warp; row < 128; row += 8) {
+    double a[4];
+    for (int j = 0; j < 4; ++j) a[j] = fixed[row * 129 + lane * 4 + j];
+    H128Butterfly(a);
+    for (int j = 0; j < 4; ++j) {
+      int c = lane * 4 + j;
+      float restored = float(a[j] * 0x1p-24 * double(__half2float(suh[ib + row])) * double(__half2float(svh[ob + c])));
+      tile[row * 129 + c] = factor != 0 ? bf(restored * __frcp_rn(factor)) : 0;
+    }
+  }
+  __syncthreads();
+}
+// One thread per expert builds a stable list of (row, top-8 slot) pairs.
+// Group offsets are independent of scheduling and stay entirely on the device.
+__global__ void group_routes(const RoutedWork* work, size_t stride, int rows, ExpertRoutes* routes) {
+  __shared__ int counts[128];
+  int expert = threadIdx.x, count = 0;
+  for (int row = 0; row < rows; ++row) {
+    auto ids = batch_row(work, row, stride)->ids;
+    for (int slot = 0; slot < 8; ++slot)
+      if (ids[slot] == expert) routes->pairs[expert][count++] = row * 8 + slot;
+  }
+  counts[expert] = (count + 3) / 4;
+  __syncthreads();
+  int offset = 0;
+  for (int i = 0; i < expert; ++i) offset += counts[i];
+  for (int i = 0; i < count; i += 4) {
+    int group = offset + i / 4;
+    routes->expert[group] = expert;
+    routes->first[group] = i;
+    routes->count[group] = min(4, count - i);
+  }
+  if (expert == 127) routes->groups = offset + counts[expert];
+}
+template <int Rows>
+__global__ void k3_tile(K3 w, int inputs, RoutedWork* work, size_t stride, const ExpertRoutes* routes, bool down) {
+  extern __shared__ float tile[];
+  int group = blockIdx.y, expert, count;
+  const float* values[Rows];
+  float* outputs[Rows];
+  if constexpr (Rows == 1) {
+    expert = work->ids[group];
+    count = 1;
+    values[0] = work->input + (down ? group * inputs : 0);
+    outputs[0] = work->partial + group * 2304;
+  } else {
+    if (group >= routes->groups) return;
+    expert = routes->expert[group];
+    count = routes->count[group];
+    for (int j = 0; j < count; ++j) {
+      int pair = routes->pairs[expert][routes->first[group] + j];
+      auto item = batch_row(work, pair / 8, stride);
+      values[j] = item->input + (down ? (pair % 8) * inputs : 0);
+      outputs[j] = item->partial + (pair % 8) * 2304;
+    }
+  }
   auto codes = w.codes + size_t(expert) * inputs * 2304 * 3 / 8;
   auto suh = static_cast<const half*>(w.suh) + expert * inputs;
   auto svh = static_cast<const half*>(w.svh) + expert * 2304;
-  int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-  float sums[8]{};
-  const int col = threadIdx.x % 128;
+  float factor = w.maxima ? w.maxima[expert] / w.denominator[0] : 1;
+  int ob = blockIdx.x * 128, col = threadIdx.x % 128;
+  float accum[Rows][8]{};
   for (int ib = 0; ib < inputs; ib += 128) {
-    for (int column = warp; column < 128; column += 8) {
-      // Every Mul1 codebook entry is an exact multiple of 2^-17.
-      // One 128-entry column sum fits int32, including its worst-case signs.
-      int a[4];
-      for (int j = 0; j < 4; ++j) {
-        half weight = DecodeWeight<3>(codes, 0, inputs, 2304, ib + lane * 4 + j, ob + column);
-        a[j] = __float2int_rn(__half2float(weight) * 0x1p17f);
+    restore_tile(tile, codes, inputs, ib, ob, suh, svh, factor);
+#pragma unroll
+    for (int row = 0; row < Rows; ++row) {
+      if (row >= count) break;
+      auto& sums = accum[row];
+      auto in = values[row] + ib;
+      for (int j = 0; j < 8; ++j) {
+        int lane16 = threadIdx.x / 128 + 2 * j;
+        for (int i = lane16; i < 128; i += 16) sums[j] = fmaf(in[i], tile[i * 129 + col], sums[j]);
       }
-      H128Butterfly(a);
-      for (int j = 0; j < 4; ++j) fixed[(lane * 4 + j) * 129 + column] = a[j];
-    }
-    __syncthreads();
-    float factor = w.maxima ? w.maxima[expert] / w.denominator[0] : 1;
-    for (int row = warp; row < 128; row += 8) {
-      double a[4];
-      for (int j = 0; j < 4; ++j) a[j] = fixed[row * 129 + lane * 4 + j];
-      H128Butterfly(a);
-      for (int j = 0; j < 4; ++j) {
-        int c = lane * 4 + j;
-        float restored =
-            float(a[j] * 0x1p-24 * double(__half2float(suh[ib + row])) * double(__half2float(svh[ob + c])));
-        tile[row * 129 + c] = factor != 0 ? bf(restored * __frcp_rn(factor)) : 0;
-      }
-    }
-    __syncthreads();
-    const float* in = x + (down ? slot * inputs : 0) + ib;
-    for (int j = 0; j < 8; ++j) {
-      int lane16 = threadIdx.x / 128 + 2 * j;
-      for (int i = lane16; i < 128; i += 16) sums[j] = fmaf(in[i], tile[i * 129 + col], sums[j]);
     }
     __syncthreads();
   }
-  for (int j = 0; j < 8; ++j) tile[(threadIdx.x / 128 + 2 * j) * 129 + col] = sums[j];
-  __syncthreads();
-  if (threadIdx.x < 128) {
-    float lanes[16];
-    for (int i = 0; i < 16; ++i) lanes[i] = tile[i * 129 + col];
-    for (int n = 8; n; n /= 2)
-      for (int i = 0; i < n; ++i) lanes[i] += lanes[i + n];
-    partial[slot * 2304 + ob + col] = lanes[0];
+#pragma unroll
+  for (int row = 0; row < Rows; ++row) {
+    if (row >= count) break;
+    auto& sums = accum[row];
+    float* partial = outputs[row];
+    for (int j = 0; j < 8; ++j) tile[(threadIdx.x / 128 + 2 * j) * 129 + col] = sums[j];
+    __syncthreads();
+    if (threadIdx.x < 128) {
+      float lanes[16];
+      for (int i = 0; i < 16; ++i) lanes[i] = tile[i * 129 + col];
+      for (int n = 8; n; n /= 2)
+        for (int i = 0; i < n; ++i) lanes[i] += lanes[i + n];
+      partial[ob + col] = lanes[0];
+    }
+    __syncthreads();
   }
 }
-__global__ void finish(K3 w, RoutedWork* work, bool down) {
+__global__ void finish(K3 w, RoutedWork* work, bool down, size_t stride) {
+  work = batch_row(work, blockIdx.z, stride);
   int col = blockIdx.x * 128 + threadIdx.x, slot = blockIdx.y, expert = work->ids[slot];
   float raw = bf(work->partial[slot * 2304 + col]);
   if (w.maxima) raw *= ((work->peaks[down ? slot : 0] * w.maxima[expert]) * __frcp_rn(1536.f * w.denominator[0]));
@@ -187,12 +257,15 @@ __global__ void finish(K3 w, RoutedWork* work, bool down) {
   else
     work->gate_up[slot * 2304 + col] = bf(raw);
 }
-__global__ void activate(RoutedWork* w) {
+__global__ void activate(RoutedWork* w, size_t stride) {
+  w = batch_row(w, blockIdx.z, stride);
   int i = blockIdx.x * 128 + threadIdx.x, s = blockIdx.y;
   auto p = w->gate_up + s * 2304;
   w->activated[s * 1152 + i] = bf(4 * tanhf(p[i] / 4) * sigmoid(p[i]) * (25 * tanhf(p[i + 1152] / 25)) * w->weights[s]);
 }
-__global__ void combine(RoutedWork* w, float* y) {
+__global__ void combine(RoutedWork* w, float* y, size_t stride) {
+  w = batch_row(w, blockIdx.z, stride);
+  y = batch_row(y, blockIdx.z, stride);
   int i = blockIdx.x * 128 + threadIdx.x;
   float sum = 0;
   for (int j = 0; j < 4; ++j) sum += w->down[j * 2304 + i] + w->down[(j + 4) * 2304 + i];
@@ -235,27 +308,38 @@ Routed::Routed(const Bindings& b, int layer) {
   down = bind("down", "w2");
 }
 void initialize_operators() {
-  check_cuda(cudaFuncSetAttribute(k3_tile, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
+  check_cuda(cudaFuncSetAttribute(k3_tile<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
+  check_cuda(cudaFuncSetAttribute(k3_tile<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
 }
-void project(Matrix w, const float* x, float* y, bool round_output) {
+void project(Matrix w, const float* x, float* y, bool round_output, int rows, size_t stride) {
   int lanes = w.rows >= 1024 ? (w.cols == 64 ? 8 : 16) : 32;
-  project_kernel<<<(w.rows * lanes + 255) / 256, 256>>>(w, x, y, round_output, lanes);
+  project_kernel<<<dim3((w.rows * lanes + 255) / 256, rows), 256>>>(w, x, y, round_output, lanes, stride);
 }
 void routed(const Routed& weights, const float* x, RoutedWork* work, float* y) {
-  project(weights.router, x, work->scores, false);
-  choose<<<1, 1>>>(work, weights.bias);
+  routed_batch(weights, x, work, y, 1, 0, nullptr);
+}
+void routed_batch(const Routed& weights, const float* x, RoutedWork* work, float* y, int tokens, size_t stride,
+                  ExpertRoutes* routes) {
+  project(weights.router, x, work->scores, false, tokens, stride);
+  choose<<<tokens, 1>>>(work, weights.bias, stride);
+  if (tokens > 1) group_routes<<<1, 128>>>(work, stride, tokens, routes);
   auto apply = [&](K3 w, int inputs, const float* value, bool down) {
     int rows = down ? 8 : 1;
     bool nv = w.maxima != nullptr;
-    row_peak<<<rows, 128>>>(value, inputs, work->peaks);
-    quantize<<<dim3(inputs / (nv ? 16 : 32), rows), 32>>>(value, inputs, work->peaks, nv, work->input);
-    k3_tile<<<dim3(18, 1, 8), 256, shared_bytes>>>(w, inputs, work->input, work->ids, work->partial, down);
-    finish<<<dim3(18, 8), 128>>>(w, work, down);
+    row_peak<<<dim3(rows, 1, tokens), 128>>>(value, inputs, work->peaks, stride);
+    quantize<<<dim3(inputs / (nv ? 16 : 32), rows, tokens), 32>>>(value, inputs, work->peaks, nv, work->input, stride);
+    if (tokens == 1)
+      k3_tile<1><<<dim3(18, 8), 256, shared_bytes>>>(w, inputs, work, stride, nullptr, down);
+    else {
+      int groups = std::min(tokens * 8, 128 + tokens * 2);
+      k3_tile<4><<<dim3(18, groups), 256, shared_bytes>>>(w, inputs, work, stride, routes, down);
+    }
+    finish<<<dim3(18, 8, tokens), 128>>>(w, work, down, stride);
   };
   apply(weights.gate, 2304, x, false);
-  activate<<<dim3(9, 8), 128>>>(work);
+  activate<<<dim3(9, 8, tokens), 128>>>(work, stride);
   apply(weights.down, 1152, work->activated, true);
-  combine<<<18, 128>>>(work, y);
+  combine<<<dim3(18, 1, tokens), 128>>>(work, y, stride);
   check_cuda(cudaGetLastError());
 }
 }  // namespace inkling

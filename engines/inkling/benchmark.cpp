@@ -42,12 +42,14 @@ double seconds(Clock::time_point start, Clock::time_point end) {
 }
 
 // Diagnostic only. Stream every teacher-forced position for an independent comparison.
-void replay(Session& session, std::span<const int> ids, const char* path) {
+void replay(Session& session, std::span<const int> ids, const char* path, size_t chunk) {
   std::ofstream file(path, std::ios::binary);
   file.exceptions(std::ios::failbit | std::ios::badbit);
   std::vector<float> row(vocabulary);
-  for (int id : ids) {
-    session.prefill(std::span(&id, 1));
+  while (!ids.empty()) {
+    size_t take = std::min(chunk, ids.size());
+    session.prefill(ids.first(take));
+    ids = ids.subspan(take);
     check_cuda(cudaMemcpy(row.data(), session.logits(), row.size() * sizeof(float), cudaMemcpyDeviceToHost));
     file.write(reinterpret_cast<const char*>(row.data()), row.size() * sizeof(float));
   }
@@ -59,11 +61,12 @@ int main(int argc, char** argv) try {
   using namespace inkling;
   if (argc < 5)
     throw std::runtime_error(
-        "inkling-bench time MODEL CAPACITY OUTPUT REPEATS [--profile] or replay MODEL CAPACITY LOGITS; prompt IDs on "
+        "inkling-bench time MODEL CAPACITY OUTPUT REPEATS [--profile] or replay MODEL CAPACITY LOGITS [CHUNK]; prompt "
+        "IDs on "
         "stdin");
   bool diagnostic = std::string_view(argv[1]) == "replay";
   bool profile = argc == 7 && std::string_view(argv[6]) == "--profile";
-  if (diagnostic ? argc != 5 : (std::string_view(argv[1]) != "time" || (argc != 6 && !profile)))
+  if (diagnostic ? (argc != 5 && argc != 6) : (std::string_view(argv[1]) != "time" || (argc != 6 && !profile)))
     throw std::runtime_error("invalid benchmark mode or arguments");
   int capacity = positive(argv[3], 1048576);
   int outputs = diagnostic ? 1 : positive(argv[4], capacity);
@@ -72,7 +75,7 @@ int main(int argc, char** argv) try {
   Checkpoint model(argv[2]);
   Session session(model, capacity);
   if (diagnostic) {
-    replay(session, ids, argv[4]);
+    replay(session, ids, argv[4], argc == 6 ? positive(argv[5], capacity) : 1);
     return 0;
   }
   std::vector<int> generated(outputs);
