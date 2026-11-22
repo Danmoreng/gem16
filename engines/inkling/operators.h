@@ -51,5 +51,5 @@ struct RoutedCapture {
 void routed(const Routed&, const float* x, RoutedWork*, float* y, RoutedCapture);
 void routed_batch(const Routed&, const float* x, RoutedWork*, float* y, int rows, size_t stride, ExpertRoutes*,
                   cudaStream_t stream = 0, bool tensor = false, uint4* packed = nullptr,
-                  const RoutedCapture* capture = nullptr);
+                  const RoutedCapture* capture = nullptr, bool direct = false);
 }  // namespace inkling

@@ -17,6 +17,7 @@ struct Options {
   std::optional<std::string> message;
   int capacity = 65536, port = 8080, limit = 0;
   PrefillBackend prefill_backend = PrefillBackend::strict;
+  DecodeBackend decode_backend = DecodeBackend::restored_k3;
   bool json = false, render_only = false;
   gem16::SamplingOptions sampling{.enabled = true, .penalties = {}};
 };

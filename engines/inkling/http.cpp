@@ -81,6 +81,7 @@ int server_main(int argc, char** argv) try {
       "\"int8\",\"resident_sessions\":1,\"session_limit\":1,\"mtp_draft_tokens\":0,\"max_context_tokens\":" +
       std::to_string(o.capacity) +
       ",\"prefill_backend\":" + Quote(o.prefill_backend == PrefillBackend::tensor_k3 ? "tensor-k3" : "strict") +
+      ",\"decode_backend\":" + Quote(decode_backend_name(o.decode_backend)) +
       ",\"capabilities\":{\"vision\":false,\"audio\":false,\"mtp\":false,\"tools\":false,\"responses\":false},"
       "\"sampling\":{\"enabled\":" +
       (o.sampling.enabled ? "true" : "false") + "}}";

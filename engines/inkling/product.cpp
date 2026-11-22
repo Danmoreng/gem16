@@ -97,6 +97,10 @@ Options parse_options(int argc, char** argv, bool server) {
       o.prefill_backend = PrefillBackend::tensor_k3;
       continue;
     }
+    if (key == "--direct-k3-decode") {
+      o.decode_backend = DecodeBackend::direct_k3;
+      continue;
+    }
     if (key == "--greedy") {
       o.sampling.enabled = false;
       continue;
@@ -150,7 +154,7 @@ Runtime::Runtime(const Options& value)
     : options(value),
       tokenizer(value.model),
       checkpoint(value.model),
-      session(checkpoint, value.capacity, value.sampling.enabled, value.prefill_backend) {}
+      session(checkpoint, value.capacity, value.sampling.enabled, value.prefill_backend, value.decode_backend) {}
 Request Runtime::prepare(const std::vector<Message>& messages, std::string_view effort, int limit,
                          gem16::SamplingOptions sampling) const {
   auto ids = tokenizer.chat(messages, effort);

@@ -315,6 +315,7 @@ size_t prefill_frame_bytes(int capacity) { return (sizeof(Frame) - sizeof(Banks)
 struct Session::Impl {
   Resident resident;
   const Plan& plan;
+  const DecodeBackend decode_backend;
   size_t free_when_ready = 0;
   int position = 0;
   bool failed = false;
@@ -368,8 +369,8 @@ struct Session::Impl {
   void project(Matrix m, const float* x, float* y, bool rounded = true, int rows = 1, size_t stride = 0) {
     inkling::project(m, x, y, rounded, rows, stride, stream, plan.backend == PrefillBackend::tensor_k3);
   }
-  Impl(Checkpoint& model, int capacity, PrefillBackend backend)
-      : resident(model, Plan(capacity, backend)), plan(resident.plan) {
+  Impl(Checkpoint& model, int capacity, PrefillBackend backend, DecodeBackend decode)
+      : resident(model, Plan(capacity, backend)), plan(resident.plan), decode_backend(decode) {
     const Bindings b{model, resident};
     const auto& p = plan;
     for (int i = 0; i < 24; ++i) layers.emplace_back(b, i);
@@ -612,8 +613,10 @@ struct Session::Impl {
     for (int id : ids)
       if (id < 0 || id >= vocabulary) throw std::runtime_error("invalid Inkling token ID");
   }
-  void chunk(std::span<const int> ids, bool output, LogitObserver observer = nullptr, void* context = nullptr) {
+  void chunk(std::span<const int> ids, bool output, LogitObserver observer = nullptr, void* context = nullptr,
+             bool eager_decode = false) {
     const int rows = static_cast<int>(ids.size());
+    const bool direct = decode_backend == DecodeBackend::direct_k3 && (capture_step || eager_decode);
     if (rows > 1 && plan.backend == PrefillBackend::tensor_k3) {
       for (int first = 0; first < rows; first += 64) {
         PromptIds packed{};
@@ -649,7 +652,7 @@ struct Session::Impl {
       }
       if (visit.layer % 6 == 0) ++depth;
       routed_batch(layer.moe, frames->input[3], &frames->moe, frames->sub, rows, sizeof(Frame), &w->routes, stream,
-                   tensor, packed_activations);
+                   tensor, packed_activations, nullptr, direct);
       if (!tensor || rows == 1) {
         for (int r = 0; r < rows; ++r)
           finish_visit(index, layer, frames + r, position + r, trace && output && r == rows - 1);
@@ -705,8 +708,8 @@ struct Session::Impl {
     trace_ready = false;
   }
 };
-Session::Session(Checkpoint& model, int capacity, bool enable_sampling, PrefillBackend backend)
-    : impl(std::make_unique<Impl>(model, capacity, backend)) {
+Session::Session(Checkpoint& model, int capacity, bool enable_sampling, PrefillBackend backend, DecodeBackend decode)
+    : impl(std::make_unique<Impl>(model, capacity, backend, decode)) {
   // Prime the fixed CUDA/cuBLAS dispatch before exposing a request-ready session.
   const int warm = 0;
   impl->chunk(std::span(&warm, 1), true);
@@ -767,13 +770,14 @@ bool Session::prefill_interruptible(std::span<const int> ids, bool (*cancel)(con
       }
       return true;
     }
+    const bool eager_decode = ids.size() == 1;
     while (!ids.empty()) {
       if (cancel && cancel(context)) {
         reset();
         return false;
       }
       auto n = std::min(ids.size(), size_t(impl->plan.chunk_rows));
-      impl->chunk(ids.first(n), n == ids.size());
+      impl->chunk(ids.first(n), n == ids.size(), nullptr, nullptr, eager_decode);
       ids = ids.subspan(n);
       if (cancel || progress) check_cuda(cudaStreamSynchronize(impl->stream));
       if (progress) progress(context, impl->position);

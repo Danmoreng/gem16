@@ -1,11 +1,16 @@
 #pragma once
 #include <span>
+#include <string_view>
 
 #include "gem16/sampling.h"
 #include "native_checkpoint.h"
 
 namespace inkling {
 constexpr int hidden_size = 2304, vocabulary = 200058;
+enum class DecodeBackend { restored_k3, direct_k3 };
+constexpr std::string_view decode_backend_name(DecodeBackend backend) {
+  return backend == DecodeBackend::direct_k3 ? "direct-k3" : "restored-k3";
+}
 struct StartupMemory {
   size_t free_before_weights, free_after_weights, free_after_state, free_when_ready;
 };
@@ -14,7 +19,8 @@ using LogitObserver = void (*)(void*, const float*, cudaStream_t);
 using ProgressObserver = void (*)(const void*, int);
 class Session {
  public:
-  Session(Checkpoint&, int capacity, bool enable_sampling = false, PrefillBackend backend = PrefillBackend::strict);
+  Session(Checkpoint&, int capacity, bool enable_sampling = false, PrefillBackend backend = PrefillBackend::strict,
+          DecodeBackend decode_backend = DecodeBackend::restored_k3);
   ~Session();
   StartupMemory startup_memory() const;
   void reset();

@@ -50,13 +50,24 @@ int main(int argc, char** argv) try {
     if (!line.empty() || !std::cin.eof()) throw std::runtime_error("incomplete JSON line");
     return 0;
   }
-  bool tensor = argc > 3 && std::string_view(argv[argc - 1]) == "--tensor-prefill";
-  if (tensor) --argc;
+  bool tensor = false;
+  auto decode = inkling::DecodeBackend::restored_k3;
+  while (argc > 3) {
+    const std::string_view flag = argv[argc - 1];
+    if (flag == "--tensor-prefill" && !tensor)
+      tensor = true;
+    else if (flag == "--direct-k3-decode" && decode == inkling::DecodeBackend::restored_k3)
+      decode = inkling::DecodeBackend::direct_k3;
+    else
+      break;
+    --argc;
+  }
   auto backend = tensor ? inkling::PrefillBackend::tensor_k3 : inkling::PrefillBackend::strict;
   if (argc < 4)
     throw std::runtime_error(
         "usage: inkling-run inspect|load CHECKPOINT CAPACITY\n"
-        "       inkling-run generate CHECKPOINT CAPACITY NEW_TOKENS ID [ID ...]");
+        "       inkling-run generate CHECKPOINT CAPACITY NEW_TOKENS ID [ID ...] [--tensor-prefill] "
+        "[--direct-k3-decode]");
   std::string_view mode = argv[1];
   int capacity = integer(argv[3]);
   inkling::Plan plan(capacity, backend);
@@ -88,7 +99,7 @@ int main(int argc, char** argv) try {
     throw std::runtime_error("invalid mode or arguments");
   inkling::Checkpoint model(argv[2]);
   if (mode == "generate") {
-    inkling::Session session(model, capacity, false, backend);
+    inkling::Session session(model, capacity, false, backend, decode);
     session.prefill(ids);
     for (int i = 0; i < steps; ++i) {
       int id = session.next_id();
@@ -101,9 +112,10 @@ int main(int argc, char** argv) try {
   std::cout << "tensors=" << model.tensors.size() << " weight_bytes=" << model.weight_bytes
             << " visits=" << plan.visits.size() << " int8_kv_bytes=" << plan.cache_bytes
             << " conv_bytes=" << plan.conv_bytes << " bank_bytes=" << plan.bank_bytes
-            << " workspace_bytes=" << plan.work_bytes << " desktop_reserve_bytes=" << plan.desktop_reserve << '\n';
+            << " workspace_bytes=" << plan.work_bytes << " desktop_reserve_bytes=" << plan.desktop_reserve
+            << " decode_backend=" << inkling::decode_backend_name(decode) << '\n';
   if (mode == "load") {
-    inkling::Session session(model, capacity, false, backend);
+    inkling::Session session(model, capacity, false, backend, decode);
     auto memory = session.startup_memory();
     std::cout << "free_before=" << memory.free_before_weights << " free_after_weights=" << memory.free_after_weights
               << " free_after_state=" << memory.free_after_state << " free_when_ready=" << memory.free_when_ready

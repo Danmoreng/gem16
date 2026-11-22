@@ -78,14 +78,16 @@ int main(int argc, char** argv) try {
   using namespace inkling;
   if (argc < 5)
     throw std::runtime_error(
-        "usage: inkling-bench time MODEL CAPACITY OUTPUT REPEATS [--tensor-prefill] "
+        "usage: inkling-bench time MODEL CAPACITY OUTPUT REPEATS [--tensor-prefill] [--direct-k3-decode] "
         "[--profile|--profile-prefill|--profile-decode] [--progress] "
         "[--fill-final]\n"
         "       inkling-bench replay|replay-all MODEL CAPACITY LOGITS [CHUNK] [--tensor-prefill]\n"
-        "       inkling-bench replay-decode MODEL CAPACITY LOGITS PREFIX [--tensor-prefill]; token IDs on stdin");
+        "       inkling-bench replay-decode MODEL CAPACITY LOGITS PREFIX [--tensor-prefill] [--direct-k3-decode]; "
+        "token IDs on stdin");
   const std::string_view mode = argv[1];
   bool all = mode == "replay-all", decode = mode == "replay-decode", diagnostic = all || decode || mode == "replay";
   bool fill_final = false, progress = false, tensor = false;
+  DecodeBackend decode_backend = DecodeBackend::restored_k3;
   Profile profile = Profile::none;
   if (!diagnostic && (mode != "time" || argc < 6)) throw std::invalid_argument("invalid benchmark mode");
   size_t chunk = 1;
@@ -99,6 +101,8 @@ int main(int argc, char** argv) try {
     std::string_view flag = argv[opt];
     if (flag == "--tensor-prefill")
       tensor = true;
+    else if (flag == "--direct-k3-decode")
+      decode_backend = DecodeBackend::direct_k3;
     else if (!diagnostic && flag == "--progress")
       progress = true;
     else if (!diagnostic && flag == "--fill-final")
@@ -117,7 +121,7 @@ int main(int argc, char** argv) try {
   int repeats = diagnostic ? 1 : positive(argv[5], 1000);
   auto ids = read_ids(capacity - outputs + (fill_final ? 0 : 1));
   Checkpoint model(argv[2]);
-  Session session(model, capacity, false, tensor ? PrefillBackend::tensor_k3 : PrefillBackend::strict);
+  Session session(model, capacity, false, tensor ? PrefillBackend::tensor_k3 : PrefillBackend::strict, decode_backend);
   if (diagnostic) {
     replay(session, ids, argv[4], chunk, all, decode);
     return 0;
@@ -165,6 +169,7 @@ int main(int argc, char** argv) try {
     std::cout.precision(10);
     std::cout << "{\"sample\":" << r << ",\"capacity\":" << capacity << ",\"prompt_tokens\":" << ids.size()
               << ",\"prefill_backend\":\"" << (tensor ? "tensor-k3" : "strict")
+              << "\",\"decode_backend\":\"" << decode_backend_name(decode_backend)
               << "\",\"progress_sync\":" << (progress ? "true" : "false")
               << ",\"filled_positions\":" << ids.size() + outputs - (fill_final ? 0 : 1)
               << ",\"output_tokens\":" << outputs << ",\"prefill_s\":" << seconds(start, prompt_end)

@@ -481,6 +481,69 @@ __global__ void rotated_expert(K3 w, int inputs, RoutedWork* work, size_t stride
     }
   }
 }
+// Round the transformed activation to FP16 and
+// contract with the K3 codebook before restoring each output coordinate.
+__global__ void rotate_decode_input(K3 w, int inputs, const RoutedWork* work, half* packed, bool down) {
+  const int slot = blockIdx.y, expert = work->ids[slot];
+  const int start = blockIdx.x * 128 + threadIdx.x * 4;
+  const float* value = work->features + (down ? slot * inputs : 0) + start;
+  const half* scales = static_cast<const half*>(w.suh) + expert * inputs + start;
+  float a[4];
+  for (int j = 0; j < 4; ++j) a[j] = value[j] * float(scales[j]);
+  H128Butterfly(a);
+  for (int j = 0; j < 4; ++j)
+    packed[slot * inputs + start + j] = __float2half_rn(a[j] * 0.08838834764831845f);
+}
+__global__ void rotated_decode_expert(K3 w, int inputs, RoutedWork* work, const half* packed, bool down) {
+  const int slot = blockIdx.y, expert = work->ids[slot], ob = blockIdx.x * 128;
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, inner = lane % 4 * 2;
+  const auto* words = reinterpret_cast<const uint32_t*>(w.codes + size_t(expert) * inputs * 2304 * 3 / 8);
+  const auto* x = reinterpret_cast<const half2*>(packed + slot * inputs + inner);
+  float sum0 = 0.f, sum1 = 0.f;
+#pragma unroll 4
+  for (int k = 0; k < inputs; k += 16) {
+    size_t tile = (k / 16) * (2304 / 16) + (ob / 16) + warp;
+    uint32_t bits = lane < 24 ? words[tile * 24 + lane] : 0;
+    uint32_t b[4];
+    decode_lane8(bits, lane, b);
+    const float2 a0 = __half22float2(x[k / 2]), a1 = __half22float2(x[k / 2 + 4]);
+    const float2 b0 = __half22float2(half2_uint32(b[0]).as_half2);
+    const float2 b1 = __half22float2(half2_uint32(b[1]).as_half2);
+    const float2 b2 = __half22float2(half2_uint32(b[2]).as_half2);
+    const float2 b3 = __half22float2(half2_uint32(b[3]).as_half2);
+    sum0 = fmaf(a0.x, b0.x, sum0);
+    sum0 = fmaf(a0.y, b0.y, sum0);
+    sum0 = fmaf(a1.x, b1.x, sum0);
+    sum0 = fmaf(a1.y, b1.y, sum0);
+    sum1 = fmaf(a0.x, b2.x, sum1);
+    sum1 = fmaf(a0.y, b2.y, sum1);
+    sum1 = fmaf(a1.x, b3.x, sum1);
+    sum1 = fmaf(a1.y, b3.y, sum1);
+  }
+  for (int mask = 2; mask; mask /= 2) {
+    sum0 += __shfl_xor_sync(0xffffffff, sum0, mask);
+    sum1 += __shfl_xor_sync(0xffffffff, sum1, mask);
+  }
+  __shared__ float transformed[128];
+  if (!(lane % 4)) {
+    transformed[warp * 16 + lane / 4] = sum0;
+    transformed[warp * 16 + lane / 4 + 8] = sum1;
+  }
+  __syncthreads();
+  if (warp != 0) return;
+  float a[4];
+  for (int j = 0; j < 4; ++j) a[j] = transformed[lane * 4 + j];
+  H128Butterfly(a);
+  const half* sv = static_cast<const half*>(w.svh) + expert * 2304 + ob;
+  const float factor = w.maxima ? w.maxima[expert] / w.denominator[0] : 1.f;
+  const float peak = work->peaks[down ? slot : 0];
+  for (int j = 0; j < 4; ++j) {
+    int c = lane * 4 + j;
+    float raw = factor != 0 ? bf(a[j] * 0.08838834764831845f * float(sv[c]) * __frcp_rn(factor)) : 0;
+    if (w.maxima) raw *= ((peak * w.maxima[expert]) * __frcp_rn(1536.f * w.denominator[0]));
+    work->projected[slot * 2304 + ob + c] = down ? raw : bf(raw);
+  }
+}
 __global__ void activate(RoutedWork* w, size_t stride) {
   w = batch_row(w, blockIdx.z, stride);
   int i = blockIdx.x * 128 + threadIdx.x, s = blockIdx.y;
@@ -554,7 +617,8 @@ void routed(const Routed& weights, const float* x, RoutedWork* work, float* y, R
   routed_batch(weights, x, work, y, 1, 0, nullptr, nullptr, false, nullptr, &capture);
 }
 void routed_batch(const Routed& weights, const float* x, RoutedWork* work, float* y, int tokens, size_t stride,
-                  ExpertRoutes* routes, cudaStream_t stream, bool tensor, uint4* packed, const RoutedCapture* capture) {
+                  ExpertRoutes* routes, cudaStream_t stream, bool tensor, uint4* packed, const RoutedCapture* capture,
+                  bool direct) {
   // The top-eight decision is discontinuous. Keep the reference FP32
   // reduction order on the stored router weights for every prefill backend.
   project(weights.router, x, work->scores, false, tokens, stride, stream);
@@ -572,7 +636,13 @@ void routed_batch(const Routed& weights, const float* x, RoutedWork* work, float
     row_peak<<<dim3(rows, 1, tokens), 128, 0, stream>>>(value, inputs, work->peaks, stride);
     quantize<<<dim3((inputs + 255) / 256, rows, tokens), 256, 0, stream>>>(value, inputs, work->peaks, nv,
                                                                            work->features, stride);
-    if (tokens == 1)
+    if (tokens == 1 && direct) {
+      // The route arena is idle for a single token and is rebuilt by the next batch.
+      static_assert(sizeof(ExpertRoutes) >= 8 * 2304 * sizeof(half));
+      auto* one_token = reinterpret_cast<half*>(routes);
+      rotate_decode_input<<<dim3(inputs / 128, 8), 32, 0, stream>>>(w, inputs, work, one_token, down);
+      rotated_decode_expert<<<dim3(18, 8), 256, 0, stream>>>(w, inputs, work, one_token, down);
+    } else if (tokens == 1)
       k3_tile<1><<<dim3(18, 8), 256, shared_bytes, stream>>>(w, inputs, work, stride, nullptr, down);
     else if (tensor) {
       int groups = std::min(tokens * 8, 128 + tokens * 8 / expert_group_width);
