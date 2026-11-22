@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "repository": "thinkingmachines/Inkling-2-Mini",
+  "revision": "6e7c8248f75265bdd4fbab5273304243b5d8c2cb",
+  "files": [
+    {
+      "path": "chat_template.jinja",
+      "size": 6868,
+      "sha256": "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc",
+      "git_oid": "cae99e08917fe3d9ff21551a7c9a835981c69032"
+    },
+    {
+      "path": "config.json",
+      "size": 2699,
+      "sha256": "8216dd43157f5474cfff88f486a1e433fef703c674f694e485a86a761c412b1e",
+      "git_oid": "b7de677835af1c95e3a8794bf2215b75ff7d9c3b"
+    },
+    {
+      "path": "generation_config.json",
+      "size": 98,
+      "sha256": "a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7",
+      "git_oid": "1b5d49d129001d2be58c2f254bfae3221eab6d96"
+    },
+    {
+      "path": "hf_quant_config.json",
+      "size": 67924,
+      "sha256": "7c656207d3ce37879c7be209a036b0dde43bf01f78159bff06880b868ed57143",
+      "git_oid": "ec915fa4d2b07bfe26240f71e981d34778022baf"
+    },
+    {
+      "path": "model-00001-of-00001.safetensors",
+      "size": 19526019168,
+      "sha256": "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1",
+      "lfs_oid": "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1"
+    },
+    {
+      "path": "model.safetensors.index.json",
+      "size": 109300,
+      "sha256": "c1631065b7b00787993522dddc66a68b3abee869192977fb3dcb796e63bc5838",
+      "git_oid": "3b835a38066039133931b604a0734dfae89a644e"
+    },
+    {
+      "path": "tokenizer.json",
+      "size": 26178678,
+      "sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+      "lfs_oid": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"
+    },
+    {
+      "path": "tokenizer_config.json",
+      "size": 13235,
+      "sha256": "bf09342d285139fd37ce10c70878af1d52cb390e9901e10248654293a80ee636",
+      "git_oid": "abf8fb60451e6c33d2cfa3c4dfab9f8c1e7516aa"
+    }
+  ]
+}
