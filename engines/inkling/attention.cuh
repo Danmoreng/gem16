@@ -7,7 +7,9 @@ struct KvRow {
 };
 static_assert(sizeof(KvRow) == 2112);
 
-__global__ void write_kv(KvRow* row, const float* key, const float* value) {
+__global__ void write_kv(KvRow* row, const float* key, const float* value, const int* dynamic_pos = nullptr,
+                         int slots = 0) {
+  if (dynamic_pos) row += *dynamic_pos % slots;
   int g = blockIdx.x, kind = blockIdx.y, lane = threadIdx.x;
   float x = (kind ? value : key)[g * 64 + lane];
   __shared__ float reduce[64];
@@ -25,19 +27,26 @@ __device__ float unpack(const KvRow& row, int kind, int i) {
   return bf(float(row.codes[kind][i]) * __half2float(row.scales[kind][i / 64]));
 }
 __global__ void attention_scores(const KvRow* cache, int slots, int pos, int count, const float* q, const float* r,
-                                 const BFloat* profile, float* scores) {
+                                 const BFloat* profile, float* scores, const int* dynamic_pos = nullptr) {
+  if (dynamic_pos) {
+    pos = *dynamic_pos;
+    count = min(pos + 1, slots);
+  }
   int t = blockIdx.x * 8 + threadIdx.x / 32, h = blockIdx.y, lane = threadIdx.x % 32;
-  if (t >= count) return;
-  int distance = count - 1 - t;
-  const auto& row = cache[(pos - distance) % slots];
-  float dot = 0;
-  for (int i = lane; i < 128; i += 32) dot = fmaf(q[h * 128 + i], unpack(row, 0, (h / 3) * 128 + i), dot);
-  float bias = lane < 16 && distance < 1024 ? r[h * 16 + lane] * float(profile[lane * 1024 + distance]) : 0;
-  dot = warp_sum(dot);
-  bias = warp_sum(bias);
-  if (!lane) scores[h * count + t] = bf(bf(bf(dot) * 0.08838834764831845f) + bf(bias));
+  for (; t < count; t += gridDim.x * 8) {
+    int distance = count - 1 - t;
+    const auto& row = cache[(pos - distance) % slots];
+    float dot = 0;
+    for (int i = lane; i < 128; i += 32) dot = fmaf(q[h * 128 + i], unpack(row, 0, (h / 3) * 128 + i), dot);
+    float bias = lane < 16 && distance < 1024 ? r[h * 16 + lane] * float(profile[lane * 1024 + distance]) : 0;
+    dot = warp_sum(dot);
+    bias = warp_sum(bias);
+    if (!lane) scores[h * count + t] = bf(bf(bf(dot) * 0.08838834764831845f) + bf(bias));
+  }
 }
-__global__ void attention_softmax(float* scores, const float* sinks, int count) {
+__global__ void attention_softmax(float* scores, const float* sinks, int count, const int* dynamic_pos = nullptr,
+                                  int slots = 0) {
+  if (dynamic_pos) count = min(*dynamic_pos + 1, slots);
   __shared__ float reduce[256];
   __shared__ float peak, denominator;
   float* s = scores + blockIdx.x * count;
@@ -58,7 +67,11 @@ __global__ void attention_softmax(float* scores, const float* sinks, int count) 
   for (int i = threadIdx.x; i < count; i += blockDim.x) s[i] = bf(expf(s[i] - peak) / denominator);
 }
 __global__ void attention_values(const KvRow* cache, int slots, int pos, int count, const float* scores,
-                                 const float* gate, float* out) {
+                                 const float* gate, float* out, const int* dynamic_pos = nullptr) {
+  if (dynamic_pos) {
+    pos = *dynamic_pos;
+    count = min(pos + 1, slots);
+  }
   int h = blockIdx.x, i = threadIdx.x;
   float sum = 0;
   for (int t = 0; t < count; ++t) {
@@ -71,44 +84,52 @@ __global__ void attention_values(const KvRow* cache, int slots, int pos, int cou
 // One warp reads each INT8 key for its three query heads. Preserve the
 // scalar path's dot-product order, relative-table cutoff and BF16 boundaries.
 __global__ void global_scores(const KvRow* cache, int count, const float* q, const float* r, const BFloat* profile,
-                              float* scores) {
+                              float* scores, const int* dynamic_pos = nullptr) {
+  if (dynamic_pos) count = *dynamic_pos + 1;
   int t = blockIdx.x * 8 + threadIdx.x / 32, kv = blockIdx.y, lane = threadIdx.x % 32;
-  if (t >= count) return;
-  float dot[3]{};
-  for (int i = lane; i < 128; i += 32) {
-    float k = unpack(cache[t], 0, kv * 128 + i);
+  for (; t < count; t += gridDim.x * 8) {
+    float dot[3]{};
+    for (int i = lane; i < 128; i += 32) {
+      float k = unpack(cache[t], 0, kv * 128 + i);
 #pragma unroll
-    for (int j = 0; j < 3; ++j) dot[j] = fmaf(q[(kv * 3 + j) * 128 + i], k, dot[j]);
-  }
-  int distance = count - 1 - t;
-  float coefficient = lane < 16 && distance < 1024 ? float(profile[lane * 1024 + distance]) : 0;
+      for (int j = 0; j < 3; ++j) dot[j] = fmaf(q[(kv * 3 + j) * 128 + i], k, dot[j]);
+    }
+    int distance = count - 1 - t;
+    float coefficient = lane < 16 && distance < 1024 ? float(profile[lane * 1024 + distance]) : 0;
 #pragma unroll
-  for (int j = 0; j < 3; ++j) {
-    int h = kv * 3 + j;
-    float bias = lane < 16 ? r[h * 16 + lane] * coefficient : 0;
-    float score = warp_sum(dot[j]);
-    bias = warp_sum(bias);
-    if (!lane) scores[h * count + t] = bf(bf(bf(score) * 0.08838834764831845f) + bf(bias));
+    for (int j = 0; j < 3; ++j) {
+      int h = kv * 3 + j;
+      float bias = lane < 16 ? r[h * 16 + lane] * coefficient : 0;
+      float score = warp_sum(dot[j]);
+      bias = warp_sum(bias);
+      if (!lane) scores[h * count + t] = bf(bf(bf(score) * 0.08838834764831845f) + bf(bias));
+    }
   }
 }
 
 // Probabilities have already been normalized with the sink and rounded.
 // Each CTA accumulates one contiguous span for three heads sharing V.
 constexpr int value_tile = 128;
-__global__ void global_values(const KvRow* cache, int count, const float* scores, float* partials) {
-  int kv = blockIdx.y, i = threadIdx.x;
-  int end = min(count, int(blockIdx.x + 1) * value_tile);
-  float acc[3]{};
-  for (int t = blockIdx.x * value_tile; t < end; ++t) {
-    float v = unpack(cache[t], 1, kv * 128 + i);
+__global__ void global_values(const KvRow* cache, int count, const float* scores, float* partials,
+                              const int* dynamic_pos = nullptr) {
+  if (dynamic_pos) count = *dynamic_pos + 1;
+  for (int tile = blockIdx.x; tile * value_tile < count; tile += gridDim.x) {
+    int kv = blockIdx.y, i = threadIdx.x;
+    int end = min(count, int(tile + 1) * value_tile);
+    float acc[3]{};
+    for (int t = tile * value_tile; t < end; ++t) {
+      float v = unpack(cache[t], 1, kv * 128 + i);
 #pragma unroll
-    for (int j = 0; j < 3; ++j) acc[j] = fmaf(scores[(kv * 3 + j) * count + t], v, acc[j]);
+      for (int j = 0; j < 3; ++j) acc[j] = fmaf(scores[(kv * 3 + j) * count + t], v, acc[j]);
+    }
+#pragma unroll
+    for (int j = 0; j < 3; ++j) partials[(tile * 24 + kv * 3 + j) * 128 + i] = acc[j];
   }
-#pragma unroll
-  for (int j = 0; j < 3; ++j) partials[(blockIdx.x * 24 + kv * 3 + j) * 128 + i] = acc[j];
 }
 
-__global__ void merge_values(const float* partials, int tiles, const float* gate, float* out) {
+__global__ void merge_values(const float* partials, int tiles, const float* gate, float* out,
+                             const int* dynamic_pos = nullptr) {
+  if (dynamic_pos) tiles = (*dynamic_pos + value_tile) / value_tile;
   int i = blockIdx.x * 128 + threadIdx.x;
   float sum = 0;
   for (int t = 0; t < tiles; ++t) sum += partials[t * 3072 + i];
@@ -116,10 +137,11 @@ __global__ void merge_values(const float* partials, int tiles, const float* gate
 }
 
 void split_attention(const KvRow* rows, int count, const float* q, const float* relative, const BFloat* table,
-                     float* scores, const float* sinks, const float* gate, float* partials, float* output) {
+                     float* scores, const float* sinks, const float* gate, float* partials, float* output,
+                     cudaStream_t stream = 0, const int* dynamic_pos = nullptr) {
   int tiles = (count + value_tile - 1) / value_tile;
-  global_scores<<<dim3((count + 7) / 8, 8), 256>>>(rows, count, q, relative, table, scores);
-  attention_softmax<<<24, 256>>>(scores, sinks, count);
-  global_values<<<dim3(tiles, 8), 128>>>(rows, count, scores, partials);
-  merge_values<<<24, 128>>>(partials, tiles, gate, output);
+  global_scores<<<dim3((count + 7) / 8, 8), 256, 0, stream>>>(rows, count, q, relative, table, scores, dynamic_pos);
+  attention_softmax<<<24, 256, 0, stream>>>(scores, sinks, count, dynamic_pos, 0x7fffffff);
+  global_values<<<dim3(tiles, 8), 128, 0, stream>>>(rows, count, scores, partials, dynamic_pos);
+  merge_values<<<24, 128, 0, stream>>>(partials, tiles, gate, output, dynamic_pos);
 }

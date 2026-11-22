@@ -16,7 +16,13 @@ namespace {
 constexpr int H = hidden_size;
 #include "attention.cuh"
 
-__global__ void embed(Matrix m, int id, float* x) {
+struct DecodeStep {
+  int token, position;
+  float tau;
+};
+__global__ void set_step(DecodeStep* step, DecodeStep value) { *step = value; }
+__global__ void embed(Matrix m, int id, float* x, const DecodeStep* step) {
+  if (step) id = step->token;
   int i = blockIdx.x * 128 + threadIdx.x;
   auto w = static_cast<const __nv_fp8_e4m3*>(m.data);
   x[i] = bf(float(w[size_t(id) * H + i]) * float(static_cast<const BFloat*>(m.scales)[id]));
@@ -37,7 +43,9 @@ __global__ void rms(const float* x, const BFloat* weight, float* y, bool rounded
     y[i] = rounded ? bf(v) : v;
   }
 }
-__global__ void head_norm(float* x, const BFloat* weight, int dim, float threshold, float log_scale) {
+__global__ void head_norm(float* x, const BFloat* weight, int dim, float threshold, float log_scale,
+                          const float* dynamic_scale = nullptr) {
+  if (dynamic_scale) log_scale = *dynamic_scale;
   __shared__ float scratch[128];
   int i = threadIdx.x, j = blockIdx.x * dim + i;
   float v = i < dim ? x[j] * (weight ? float(weight[j]) : 1.f) : 0;
@@ -100,7 +108,9 @@ __global__ void gate_mix(float* x, const float* msg, const float* forget, const 
   int i = blockIdx.x * 128 + threadIdx.x;
   x[i] = __fmul_rn(1.f - tanhf(forget[i]), x[i]) + __fmul_rn(tanhf(gain[i]), msg[i]);
 }
-__global__ void short_conv(float* x, BFloat* history, int width, int pos, const BFloat* weights, const float* dyn) {
+__global__ void short_conv(float* x, BFloat* history, int width, int pos, const BFloat* weights, const float* dyn,
+                           const int* dynamic_pos) {
+  if (dynamic_pos) pos = *dynamic_pos;
   int i = blockIdx.x * 128 + threadIdx.x;
   auto v = x[i];
   float sum = 0;
@@ -204,13 +214,23 @@ struct Work {
   float dot_parts[6 * 9], probabilities[24], normalized[6][H];
   float concat[2 * H], rank[64], forget[H], gain[H], attended[3072], dyn[32];
   float trace[48][H], logits[vocabulary];
+  DecodeStep step;
   int next;
 };
 static_assert(sizeof(Banks) == Plan::bank_per_row);
 static_assert(sizeof(Work) <= 8U << 20);
-void copy_hidden(float* dst, const float* src) {
-  check_cuda(cudaMemcpyAsync(dst, src, H * sizeof(float), cudaMemcpyDeviceToDevice));
-}
+struct Stream {
+  cudaStream_t handle{};
+  Stream() { check_cuda(cudaStreamCreate(&handle)); }
+  ~Stream() { cudaStreamDestroy(handle); }
+  operator cudaStream_t() const { return handle; }
+};
+struct Graph {
+  cudaGraphExec_t exec{};
+  ~Graph() {
+    if (exec) cudaGraphExecDestroy(exec);
+  }
+};
 }  // namespace
 size_t prefill_frame_bytes(int capacity) { return sizeof(Frame) * std::min(prefill_rows, capacity); }
 struct Session::Impl {
@@ -232,7 +252,16 @@ struct Session::Impl {
   Work* w;
   float *scores, *attention_partials;
   int* host_id = nullptr;
+  Stream stream;
   Blas blas;
+  Graph graphs[3];
+  const DecodeStep* capture_step = nullptr;
+  void copy_hidden(float* dst, const float* src) {
+    check_cuda(cudaMemcpyAsync(dst, src, H * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+  }
+  void project(Matrix m, const float* x, float* y, bool rounded = true, int rows = 1, size_t stride = 0) {
+    inkling::project(m, x, y, rounded, rows, stride, stream);
+  }
   Impl(Checkpoint& model, int capacity) : resident(model, Plan(capacity)), plan(resident.plan) {
     const Bindings b{model, resident};
     const auto& p = plan;
@@ -257,6 +286,7 @@ struct Session::Impl {
         p.work_bytes)
       throw std::runtime_error("attention workspace too small");
     initialize_operators();
+    check_blas(cublasSetStream(blas.handle, stream));
     check_blas(cublasSetWorkspace(blas.handle, w->blas_workspace, sizeof(w->blas_workspace)));
     check_cuda(cudaMallocHost(&host_id, sizeof(int)));
   }
@@ -265,29 +295,29 @@ struct Session::Impl {
   }
   void read_bank(Stack stack, const float* query, float* out, int queries = 1) {
     int width = stack.count >= 4 ? 128 : stack.count >= 2 ? 256 : 512;
-    normalize_stack<<<stack.count, width>>>(stack, w->normalized[0]);
+    normalize_stack<<<stack.count, width, 0, stream>>>(stack, w->normalized[0]);
     const float one = 1, zero = 0;
     if (queries == 1) {
-      bank_dot<<<dim3(9, stack.count), 128>>>(w->normalized[0], query, w->dot_parts);
-      bank_logits<<<1, stack.count>>>(w->dot_parts, w->probabilities);
+      bank_dot<<<dim3(9, stack.count), 128, 0, stream>>>(w->normalized[0], query, w->dot_parts);
+      bank_logits<<<1, stack.count, 0, stream>>>(w->dot_parts, w->probabilities);
     } else {
       check_blas(cublasSgemm(blas.handle, CUBLAS_OP_T, CUBLAS_OP_N, stack.count, queries, H, &one, w->normalized[0], H,
                              query, H, &zero, w->probabilities, stack.count));
     }
-    bank_probabilities<<<queries, 32>>>(w->probabilities, stack.count);
+    bank_probabilities<<<queries, 32, 0, stream>>>(w->probabilities, stack.count);
     if (queries == 1)
-      bank_output<<<18, 128>>>(w->normalized[0], w->probabilities, out, stack.count);
+      bank_output<<<18, 128, 0, stream>>>(w->normalized[0], w->probabilities, out, stack.count);
     else
       check_blas(cublasSgemm(blas.handle, CUBLAS_OP_N, CUBLAS_OP_N, H, queries, stack.count, &one, w->normalized[0], H,
                              w->probabilities, stack.count, &zero, out, H));
   }
   void mix(GateWeights control, float* input, const float* msg) {
-    rms<<<1, 512>>>(input, nullptr, w->concat, true);
-    rms<<<1, 512>>>(msg, nullptr, w->concat + H, true);
+    rms<<<1, 512, 0, stream>>>(input, nullptr, w->concat, true);
+    rms<<<1, 512, 0, stream>>>(msg, nullptr, w->concat + H, true);
     project(control.down, w->concat, w->rank);
     project(control.forget, w->rank, w->forget, false);
     project(control.gain, w->rank, w->gain, false);
-    gate_mix<<<18, 128>>>(input, msg, w->forget, w->gain);
+    gate_mix<<<18, 128, 0, stream>>>(input, msg, w->forget, w->gain);
   }
   void project_attention(const Layer& layer, int rows) {
     auto f = frames;
@@ -301,30 +331,34 @@ struct Session::Impl {
   void attention(const Visit& visit, int index, const Layer& layer, Frame* f, int pos) {
     const bool full = visit.layer % 6 == 5;
     auto hist = conv + index * 3 * (2 * 1024 + 2 * H);
+    const int* device_pos = capture_step ? &capture_step->position : nullptr;
     float tau = full ? 1.f + .1f * std::log(std::max(1.f, (pos + 1) / 8192.f)) : 1.f;
-    head_norm<<<24, 128>>>(f->q, layer.qclip, 128, 22.627416998f, tau);
-    head_norm<<<24, 128>>>(f->relative, layer.rclip, 16, 8.f, tau);
+    head_norm<<<24, 128, 0, stream>>>(f->q, layer.qclip, 128, 22.627416998f, tau,
+                                      full && capture_step ? &capture_step->tau : nullptr);
+    head_norm<<<24, 128, 0, stream>>>(f->relative, layer.rclip, 16, 8.f, tau,
+                                      full && capture_step ? &capture_step->tau : nullptr);
     if (full) project(layer.kdyn, f->input[1], w->dyn);
-    short_conv<<<8, 128>>>(f->k, hist, 1024, pos, layer.kn, full ? w->dyn : nullptr);
+    short_conv<<<8, 128, 0, stream>>>(f->k, hist, 1024, pos, layer.kn, full ? w->dyn : nullptr, device_pos);
     if (full) project(layer.vdyn, f->input[2], w->dyn);
-    short_conv<<<8, 128>>>(f->v, hist + 3 * 1024, 1024, pos, layer.vn, full ? w->dyn : nullptr);
-    head_norm<<<8, 128>>>(f->k, nullptr, 128, 22.627416998f, 1.f);
-    head_norm<<<8, 128>>>(f->v, nullptr, 128, 0.f, 1.f);
+    short_conv<<<8, 128, 0, stream>>>(f->v, hist + 3 * 1024, 1024, pos, layer.vn, full ? w->dyn : nullptr, device_pos);
+    head_norm<<<8, 128, 0, stream>>>(f->k, nullptr, 128, 22.627416998f, 1.f);
+    head_norm<<<8, 128, 0, stream>>>(f->v, nullptr, 128, 0.f, 1.f);
     auto rows = reinterpret_cast<KvRow*>(cache + visit.cache_offset);
     int count = std::min(pos + 1, visit.slots);
-    write_kv<<<dim3(16, 2), 64>>>(rows + pos % visit.slots, f->k, f->v);
+    write_kv<<<dim3(16, 2), 64, 0, stream>>>(capture_step ? rows : rows + pos % visit.slots, f->k, f->v, device_pos,
+                                             visit.slots);
     if (full && count >= 2048) {
       split_attention(rows, count, f->q, f->relative, layer.rel_table, scores, f->sinks, f->gate, attention_partials,
-                      w->attended);
+                      w->attended, stream, device_pos);
     } else {
-      attention_scores<<<dim3((count + 7) / 8, 24), 256>>>(rows, visit.slots, pos, count, f->q, f->relative,
-                                                           layer.rel_table, scores);
+      attention_scores<<<dim3((count + 7) / 8, 24), 256, 0, stream>>>(rows, visit.slots, pos, count, f->q, f->relative,
+                                                                      layer.rel_table, scores, device_pos);
       const int softmax_threads = count < 1024 ? 32 : 256;
-      attention_softmax<<<24, softmax_threads>>>(scores, f->sinks, count);
-      attention_values<<<24, 128>>>(rows, visit.slots, pos, count, scores, f->gate, w->attended);
+      attention_softmax<<<24, softmax_threads, 0, stream>>>(scores, f->sinks, count, device_pos, visit.slots);
+      attention_values<<<24, 128, 0, stream>>>(rows, visit.slots, pos, count, scores, f->gate, w->attended, device_pos);
     }
     project(layer.out, w->attended, f->sub);
-    short_conv<<<18, 128>>>(f->sub, hist + 6 * 1024, H, pos, layer.post_attn, nullptr);
+    short_conv<<<18, 128, 0, stream>>>(f->sub, hist + 6 * 1024, H, pos, layer.post_attn, nullptr, device_pos);
   }
   void prepare_visit(int index, const Layer& layer, Frame* f, int depth) {
     auto bank = banks + (f - frames);
@@ -357,7 +391,7 @@ struct Session::Impl {
     }
     for (int j = 0; j < 3; ++j) {
       if (messages) mix(layer.control[j], f->input[j], f->msg[j]);
-      rms<<<1, 512>>>(f->input[j], layer.norms[j], f->input[j], true);
+      rms<<<1, 512, 0, stream>>>(f->input[j], layer.norms[j], f->input[j], true);
     }
   }
   void prepare_mlp(const Visit& visit, int index, const Layer& layer, Frame* f, int depth) {
@@ -365,19 +399,20 @@ struct Session::Impl {
     bool messages = index >= 18 && index < 42;
     bool boundary = visit.layer % 6 == 0;
     if (boundary) copy_hidden(bank->history[depth++], f->h);
-    residual<<<18, 128>>>(boundary ? nullptr : f->h, f->sub, f->residual, false);
+    residual<<<18, 128, 0, stream>>>(boundary ? nullptr : f->h, f->sub, f->residual, false);
     Stack stack{};
     stack.count = depth;
     for (int j = 0; j < depth; ++j) stack.states[j] = bank->history[j];
     stack.states[stack.count++] = f->residual;
     read_bank(stack, layer.mlp_query, f->input[3]);
     if (messages) mix(layer.control[3], f->input[3], f->msg[3]);
-    rms<<<1, 512>>>(f->input[3], layer.mlp_norm, f->input[3], true);
+    rms<<<1, 512, 0, stream>>>(f->input[3], layer.mlp_norm, f->input[3], true);
   }
   void finish_visit(int index, const Layer& layer, Frame* f, int pos, bool record) {
     auto hist = conv + index * 3 * (2 * 1024 + 2 * H) + 3 * (2 * 1024 + H);
-    short_conv<<<18, 128>>>(f->sub, hist, H, pos, layer.post_mlp, nullptr);
-    residual<<<18, 128>>>(f->residual, f->sub, f->h, true);
+    short_conv<<<18, 128, 0, stream>>>(f->sub, hist, H, pos, layer.post_mlp, nullptr,
+                                       capture_step ? &capture_step->position : nullptr);
+    residual<<<18, 128, 0, stream>>>(f->residual, f->sub, f->h, true);
     if (record) copy_hidden(w->trace[index], f->h);
   }
   void output_head(Frame* f, int depth) {
@@ -386,16 +421,16 @@ struct Session::Impl {
     for (int i = 0; i < depth; ++i) stack.states[stack.count++] = bank->history[i];
     stack.states[stack.count++] = f->h;
     read_bank(stack, final_query, f->sub);
-    rms<<<1, 512>>>(f->sub, final_norm, f->input[0], true);
+    rms<<<1, 512, 0, stream>>>(f->sub, final_norm, f->input[0], true);
     project(head, f->input[0], w->logits);
-    cap_logits<<<(vocabulary + 255) / 256, 256>>>(w->logits);
-    argmax<<<1, 256>>>(w->logits, &w->next);
+    cap_logits<<<(vocabulary + 255) / 256, 256, 0, stream>>>(w->logits);
+    argmax<<<1, 256, 0, stream>>>(w->logits, &w->next);
   }
   void chunk(std::span<const int> ids, bool output) {
     const int rows = static_cast<int>(ids.size());
     for (int row = 0; row < rows; ++row) {
-      embed<<<18, 128>>>(embedding, ids[row], frames[row].h);
-      rms<<<1, 512>>>(frames[row].h, embed_norm, frames[row].h, true);
+      embed<<<18, 128, 0, stream>>>(embedding, ids[row], frames[row].h, capture_step);
+      rms<<<1, 512, 0, stream>>>(frames[row].h, embed_norm, frames[row].h, true);
     }
     int depth = 0;
     for (int index = 0; index < 48; ++index) {
@@ -410,7 +445,7 @@ struct Session::Impl {
         prepare_mlp(visit, index, layer, frames + row, depth);
       }
       if (visit.layer % 6 == 0) ++depth;
-      routed_batch(layer.moe, frames->input[3], &frames->moe, frames->sub, rows, sizeof(Frame), &w->routes);
+      routed_batch(layer.moe, frames->input[3], &frames->moe, frames->sub, rows, sizeof(Frame), &w->routes, stream);
       for (int row = 0; row < rows; ++row)
         finish_visit(index, layer, frames + row, position + row, trace && output && row == rows - 1);
     }
@@ -419,12 +454,46 @@ struct Session::Impl {
     position += rows;
     trace_ready = trace && output;
   }
+  void capture_graphs() {
+    const int positions[] = {std::min(255, plan.capacity - 1), 1023, std::min(8191, plan.capacity - 1)};
+    const int modes = 1 + (plan.capacity >= 1024) + (plan.capacity >= 2048);
+    capture_step = &w->step;
+    for (int i = 0; i < modes; ++i) {
+      position = positions[i];
+      const int token = 0;
+      cudaGraph_t graph{};
+      check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+      try {
+        chunk(std::span(&token, 1), true);
+      } catch (...) {
+        cudaStreamEndCapture(stream, &graph);
+        if (graph) cudaGraphDestroy(graph);
+        throw;
+      }
+      check_cuda(cudaStreamEndCapture(stream, &graph));
+      auto status = cudaGraphInstantiate(&graphs[i].exec, graph, 0);
+      cudaGraphDestroy(graph);
+      check_cuda(status);
+      check_cuda(cudaGraphUpload(graphs[i].exec, stream));
+    }
+    capture_step = nullptr;
+    check_cuda(cudaStreamSynchronize(stream));
+  }
+  void decode(int id) {
+    int length = position + 1;
+    DecodeStep step{id, position, 1.f + .1f * std::log(std::max(1.f, length / 8192.f))};
+    set_step<<<1, 1, 0, stream>>>(&w->step, step);
+    check_cuda(cudaGraphLaunch(graphs[(length >= 1024) + (length >= 2048)].exec, stream));
+    ++position;
+    trace_ready = false;
+  }
 };
 Session::Session(Checkpoint& model, int capacity) : impl(std::make_unique<Impl>(model, capacity)) {
   // Prime the fixed CUDA/cuBLAS dispatch before exposing a request-ready session.
   const int warm = 0;
   impl->chunk(std::span(&warm, 1), true);
   check_cuda(cudaDeviceSynchronize());
+  impl->capture_graphs();
   size_t total;
   check_cuda(cudaMemGetInfo(&impl->free_when_ready, &total));
   if (impl->free_when_ready < Plan::desktop_reserve)
@@ -449,6 +518,10 @@ void Session::prefill(std::span<const int> ids) {
   for (int id : ids)
     if (id < 0 || id >= vocabulary) throw std::runtime_error("invalid Inkling token ID");
   try {
+    if (ids.size() == 1 && !impl->trace) {
+      impl->decode(ids[0]);
+      return;
+    }
     while (!ids.empty()) {
       auto n = std::min(ids.size(), size_t(prefill_rows));
       impl->chunk(ids.first(n), n == ids.size());
@@ -461,7 +534,8 @@ void Session::prefill(std::span<const int> ids) {
 }
 int Session::next_id() const {
   if (impl->failed || !impl->position) throw std::runtime_error("empty or failed Inkling session");
-  auto status = cudaMemcpy(impl->host_id, &impl->w->next, sizeof(int), cudaMemcpyDeviceToHost);
+  auto status = cudaMemcpyAsync(impl->host_id, &impl->w->next, sizeof(int), cudaMemcpyDeviceToHost, impl->stream);
+  if (status == cudaSuccess) status = cudaStreamSynchronize(impl->stream);
   if (status != cudaSuccess) {
     impl->failed = true;
     check_cuda(status);
@@ -470,10 +544,12 @@ int Session::next_id() const {
 }
 const float* Session::logits() const {
   if (impl->failed || !impl->position) throw std::runtime_error("empty or failed Inkling session");
+  check_cuda(cudaStreamSynchronize(impl->stream));
   return impl->w->logits;
 }
 const float* Session::visit_trace() const {
   if (!impl->trace_ready || impl->failed) throw std::runtime_error("no active Inkling visit trace");
+  check_cuda(cudaStreamSynchronize(impl->stream));
   return impl->w->trace[0];
 }
 void Session::enable_trace(bool trace) {

@@ -68,6 +68,33 @@ void require_rejection(F operation) {
   }
   throw std::logic_error("invalid session operation was accepted");
 }
+// Exercise each graph on both sides of its length boundary against eager dispatch.
+void check_graphs(Checkpoint& model) {
+  constexpr int stops[] = {1022, 1023, 1024, 1025, 2046, 2047, 2048, 2049};
+  constexpr int capacity = 2049;
+  std::vector<int> ids(capacity);
+  for (int i = 0; i < capacity; ++i) ids[i] = (371 + i * 1993) % vocabulary;
+  Session session(model, capacity);
+  std::vector<float> expected(std::size(stops) * vocabulary), actual(vocabulary);
+  for (bool eager : {true, false}) {
+    session.reset();
+    int position = 0, index = 0;
+    for (int stop : stops) {
+      session.enable_trace(false);
+      if (stop - position > 1) session.prefill(std::span(ids).subspan(position, stop - position - 1));
+      session.enable_trace(eager);
+      session.prefill(std::span(&ids[stop - 1], 1));
+      auto baseline = std::span(expected).subspan(index * vocabulary, vocabulary);
+      auto dest = eager ? baseline : std::span(actual);
+      check_cuda(cudaMemcpy(dest.data(), session.logits(), dest.size_bytes(), cudaMemcpyDeviceToHost));
+      if (!eager && !same_bits(baseline, actual))
+        throw std::runtime_error("graph and eager logits differ at " + std::to_string(stop));
+      if (!eager) std::cout << "length=" << stop << " graph_logits=identical" << std::endl;
+      position = stop;
+      ++index;
+    }
+  }
+}
 void check_wrap(Checkpoint& model) {
   constexpr int capacity = 1031;
   std::array<int, capacity - 1> ids{};
@@ -106,6 +133,10 @@ int main(int argc, char** argv) try {
   if (argc != 3 && argc != 4)
     throw std::runtime_error("usage: inkling-validate-session CHECKPOINT FIXTURES [--profile] or CHECKPOINT --wrap");
   Checkpoint model(argv[1]);
+  if (argc == 3 && std::string_view(argv[2]) == "--graphs") {
+    check_graphs(model);
+    return 0;
+  }
   if (argc == 3 && std::string_view(argv[2]) == "--wrap") {
     check_wrap(model);
     return 0;

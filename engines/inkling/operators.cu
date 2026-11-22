@@ -155,13 +155,35 @@ __device__ __forceinline__ void restore_tile(float* tile, const std::byte* codes
   }
   __syncthreads();
   for (int row = warp; row < 128; row += 8) {
-    double a[4];
-    for (int j = 0; j < 4; ++j) a[j] = fixed[row * 129 + lane * 4 + j];
-    H128Butterfly(a);
+    int column_sums[4];
+    bool bounded = true;
     for (int j = 0; j < 4; ++j) {
-      int c = lane * 4 + j;
-      float restored = float(a[j] * 0x1p-24 * double(__half2float(suh[ib + row])) * double(__half2float(svh[ob + c])));
-      tile[row * 129 + c] = factor != 0 ? bf(restored * __frcp_rn(factor)) : 0;
+      column_sums[j] = fixed[row * 129 + lane * 4 + j];
+      bounded &= abs(column_sums[j]) < (1 << 24);
+    }
+    float row_scale = __half2float(suh[ib + row]);
+    // The maximum absolute intermediate of a Sylvester transform is
+    // bounded by the sum of absolute inputs. Use int32 whenever all 128
+    // values are below 2^24, including the later butterfly stages.
+    if (__all_sync(0xffffffff, bounded)) {
+      H128Butterfly(column_sums);
+      for (int j = 0; j < 4; ++j) {
+        int c = lane * 4 + j;
+        // The product of two binary16 scales is exact in binary32.
+        float sidecars = row_scale * __half2float(svh[ob + c]) * 0x1p-24f;
+        float restored = float(double(column_sums[j]) * double(sidecars));
+        tile[row * 129 + c] = factor != 0 ? bf(restored * __frcp_rn(factor)) : 0;
+      }
+    } else {
+      double wide[4];
+      for (int j = 0; j < 4; ++j) wide[j] = column_sums[j];
+      H128Butterfly(wide);
+      for (int j = 0; j < 4; ++j) {
+        int c = lane * 4 + j;
+        float sidecars = row_scale * __half2float(svh[ob + c]) * 0x1p-24f;
+        float restored = float(wide[j] * double(sidecars));
+        tile[row * 129 + c] = factor != 0 ? bf(restored * __frcp_rn(factor)) : 0;
+      }
     }
   }
   __syncthreads();
@@ -194,11 +216,13 @@ __global__ void k3_tile(K3 w, int inputs, RoutedWork* work, size_t stride, const
   int group = blockIdx.y, expert, count;
   const float* values[Rows];
   float* outputs[Rows];
+  float peak[Rows];
   if constexpr (Rows == 1) {
     expert = work->ids[group];
     count = 1;
     values[0] = work->input + (down ? group * inputs : 0);
-    outputs[0] = work->partial + group * 2304;
+    outputs[0] = (down ? work->down : work->gate_up) + group * 2304;
+    peak[0] = work->peaks[down ? group : 0];
   } else {
     if (group >= routes->groups) return;
     expert = routes->expert[group];
@@ -207,7 +231,8 @@ __global__ void k3_tile(K3 w, int inputs, RoutedWork* work, size_t stride, const
       int pair = routes->pairs[expert][routes->first[group] + j];
       auto item = batch_row(work, pair / 8, stride);
       values[j] = item->input + (down ? (pair % 8) * inputs : 0);
-      outputs[j] = item->partial + (pair % 8) * 2304;
+      outputs[j] = (down ? item->down : item->gate_up) + (pair % 8) * 2304;
+      peak[j] = item->peaks[down ? pair % 8 : 0];
     }
   }
   auto codes = w.codes + size_t(expert) * inputs * 2304 * 3 / 8;
@@ -242,20 +267,12 @@ __global__ void k3_tile(K3 w, int inputs, RoutedWork* work, size_t stride, const
       for (int i = 0; i < 16; ++i) lanes[i] = tile[i * 129 + col];
       for (int n = 8; n; n /= 2)
         for (int i = 0; i < n; ++i) lanes[i] += lanes[i + n];
-      partial[ob + col] = lanes[0];
+      float raw = bf(lanes[0]);
+      if (w.maxima) raw *= ((peak[row] * w.maxima[expert]) * __frcp_rn(1536.f * w.denominator[0]));
+      partial[ob + col] = down ? raw : bf(raw);
     }
     __syncthreads();
   }
-}
-__global__ void finish(K3 w, RoutedWork* work, bool down, size_t stride) {
-  work = batch_row(work, blockIdx.z, stride);
-  int col = blockIdx.x * 128 + threadIdx.x, slot = blockIdx.y, expert = work->ids[slot];
-  float raw = bf(work->partial[slot * 2304 + col]);
-  if (w.maxima) raw *= ((work->peaks[down ? slot : 0] * w.maxima[expert]) * __frcp_rn(1536.f * w.denominator[0]));
-  if (down)
-    work->down[slot * 2304 + col] = raw;
-  else
-    work->gate_up[slot * 2304 + col] = bf(raw);
 }
 __global__ void activate(RoutedWork* w, size_t stride) {
   w = batch_row(w, blockIdx.z, stride);
@@ -311,35 +328,35 @@ void initialize_operators() {
   check_cuda(cudaFuncSetAttribute(k3_tile<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
   check_cuda(cudaFuncSetAttribute(k3_tile<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
 }
-void project(Matrix w, const float* x, float* y, bool round_output, int rows, size_t stride) {
+void project(Matrix w, const float* x, float* y, bool round_output, int rows, size_t stride, cudaStream_t stream) {
   int lanes = w.rows >= 1024 ? (w.cols == 64 ? 8 : 16) : 32;
-  project_kernel<<<dim3((w.rows * lanes + 255) / 256, rows), 256>>>(w, x, y, round_output, lanes, stride);
+  project_kernel<<<dim3((w.rows * lanes + 255) / 256, rows), 256, 0, stream>>>(w, x, y, round_output, lanes, stride);
 }
 void routed(const Routed& weights, const float* x, RoutedWork* work, float* y) {
   routed_batch(weights, x, work, y, 1, 0, nullptr);
 }
 void routed_batch(const Routed& weights, const float* x, RoutedWork* work, float* y, int tokens, size_t stride,
-                  ExpertRoutes* routes) {
-  project(weights.router, x, work->scores, false, tokens, stride);
-  choose<<<tokens, 1>>>(work, weights.bias, stride);
-  if (tokens > 1) group_routes<<<1, 128>>>(work, stride, tokens, routes);
+                  ExpertRoutes* routes, cudaStream_t stream) {
+  project(weights.router, x, work->scores, false, tokens, stride, stream);
+  choose<<<tokens, 1, 0, stream>>>(work, weights.bias, stride);
+  if (tokens > 1) group_routes<<<1, 128, 0, stream>>>(work, stride, tokens, routes);
   auto apply = [&](K3 w, int inputs, const float* value, bool down) {
     int rows = down ? 8 : 1;
     bool nv = w.maxima != nullptr;
-    row_peak<<<dim3(rows, 1, tokens), 128>>>(value, inputs, work->peaks, stride);
-    quantize<<<dim3(inputs / (nv ? 16 : 32), rows, tokens), 32>>>(value, inputs, work->peaks, nv, work->input, stride);
+    row_peak<<<dim3(rows, 1, tokens), 128, 0, stream>>>(value, inputs, work->peaks, stride);
+    quantize<<<dim3(inputs / (nv ? 16 : 32), rows, tokens), 32, 0, stream>>>(value, inputs, work->peaks, nv,
+                                                                             work->input, stride);
     if (tokens == 1)
-      k3_tile<1><<<dim3(18, 8), 256, shared_bytes>>>(w, inputs, work, stride, nullptr, down);
+      k3_tile<1><<<dim3(18, 8), 256, shared_bytes, stream>>>(w, inputs, work, stride, nullptr, down);
     else {
       int groups = std::min(tokens * 8, 128 + tokens * 2);
-      k3_tile<4><<<dim3(18, groups), 256, shared_bytes>>>(w, inputs, work, stride, routes, down);
+      k3_tile<4><<<dim3(18, groups), 256, shared_bytes, stream>>>(w, inputs, work, stride, routes, down);
     }
-    finish<<<dim3(18, 8, tokens), 128>>>(w, work, down, stride);
   };
   apply(weights.gate, 2304, x, false);
-  activate<<<dim3(9, 8, tokens), 128>>>(work, stride);
+  activate<<<dim3(9, 8, tokens), 128, 0, stream>>>(work, stride);
   apply(weights.down, 1152, work->activated, true);
-  combine<<<dim3(18, 1, tokens), 128>>>(work, y, stride);
+  combine<<<dim3(18, 1, tokens), 128, 0, stream>>>(work, y, stride);
   check_cuda(cudaGetLastError());
 }
 }  // namespace inkling
