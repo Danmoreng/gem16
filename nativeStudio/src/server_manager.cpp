@@ -30,6 +30,7 @@ std::int64_t IntegerValue(const json::Value* value) {
 
 bool IsMoe26B(ModelProfile profile) {
   switch (profile) {
+    case ModelProfile::kInkling2MiniK3:
     case ModelProfile::kGemma4Unified12B:
       return false;
     case ModelProfile::kGemma4Moe26BA4B:
@@ -77,6 +78,14 @@ std::string HealthCompatibilityError(const ServerConfig& config,
   if (!health.available) return "Server health is unavailable";
   std::string_view expected_profile;
   switch (config.profile) {
+    case ModelProfile::kInkling2MiniK3:
+      expected_profile = "inkling2-mini-k3";
+      if (!health.text_only || health.supports_vision || health.supports_mtp ||
+          health.session_limit != 1 || health.qualification_state != "experimental" ||
+          health.max_context_tokens != config.max_context_tokens ||
+          health.sampling_enabled == config.greedy || health.kv_cache != "int8")
+        return "The live Inkling server has different text, cache, sampling or session settings";
+      break;
     case ModelProfile::kGemma4Unified12B:
       expected_profile = "gemma4-12b-unified";
       if (!health.supports_vision || health.text_only) {
@@ -294,6 +303,7 @@ HealthSnapshot ServerManager::FetchHealth(const ServerConfig& config) const {
   snapshot.status = StringValue(Member(&root, "status"));
   snapshot.model_variant = StringValue(Member(&root, "model_variant"));
   snapshot.profile_id = StringValue(Member(&root, "profile_id"));
+  snapshot.kv_cache = StringValue(Member(&root, "kv_cache"));
   snapshot.decode_mode = StringValue(Member(&root, "decode_mode"));
   snapshot.qualification_state =
       StringValue(Member(&root, "qualification_state"));
@@ -328,6 +338,9 @@ std::string ServerManager::Validate(const ServerConfig& config) const {
       !std::filesystem::is_directory(config.vision_directory)) {
     return "Vision profile is selected, but the Vision directory does not exist";
   }
+  if (config.profile == ModelProfile::kInkling2MiniK3 &&
+      (config.max_sessions != 1 || config.mtp_draft_tokens != 0 || config.mtp_adaptive))
+    return "Inkling K3 supports one slot and Ordinary decode";
   if (IsMoe26B(config.profile) && config.max_sessions != 1) {
     return "Gemma 4 26B supports exactly one resident session";
   }
@@ -379,6 +392,8 @@ std::vector<std::string> BuildServerCommand(const ServerConfig& config) {
       "--port", std::to_string(config.port), "--max-context",
       std::to_string(config.max_context_tokens), "--max-sessions",
       std::to_string(config.max_sessions)};
+  if (config.profile == ModelProfile::kInkling2MiniK3)
+    result.insert(result.end(), {"--profile", "inkling2-mini-k3"});
   if (config.greedy) result.push_back("--greedy");
   if (IsVision26B(config.profile)) {
     result.insert(result.end(),

@@ -830,7 +830,7 @@ void StudioApp::DrawSidebar() {
       : settings_.server.profile ==
               ModelProfile::kGemma4Moe26BTrellis35VisionFp8
           ? "26B Compact Vision"
-          : "26B NVFP4 (internal)";
+          : settings_.server.profile == ModelProfile::kInkling2MiniK3 ? "Inkling K3 (experimental)" : "26B NVFP4 (internal)";
   ImGui::TextDisabled("%s", profile_label);
   if (ImGui::IsItemHovered() && settings_.onboarding_complete)
     ImGui::SetTooltip("%s", ProfileLabel(settings_.server.profile));
@@ -1869,6 +1869,12 @@ void StudioApp::DrawModels() {
   for (const ModelProfile profile : PublicModelProfiles()) {
     draw_profile(CatalogForProfile(profile));
   }
+#ifdef __linux__
+  if (install.For(ModelProfile::kInkling2MiniK3).Ready()) {
+    if (ImGui::Button("Use local Inkling 2 Mini K3 (experimental)"))
+      SelectProfile(ModelProfile::kInkling2MiniK3);
+  }
+#endif
   if (!install.error.empty()) {
     ImGui::TextColored(ThemeColor({1.0f, 0.45f, 0.45f, 1.0f}, StudioColors().error), "%s", install.error.c_str());
   }
@@ -1914,7 +1920,8 @@ void StudioApp::DrawServer() {
   ImGui::BeginDisabled(ServerActionPending());
   PathField("Server executable", "##server-executable", "Browse##server", executable_, false);
   PathField("Compiled target model", "##target-model", "Browse##target", model_directory_, true);
-  PathField("Compiled MTP assistant", "##mtp-assistant", "Browse##assistant", assistant_directory_, true);
+  if (settings_.server.profile != ModelProfile::kInkling2MiniK3)
+    PathField("Compiled MTP assistant", "##mtp-assistant", "Browse##assistant", assistant_directory_, true);
   const bool vision_profile = settings_.server.profile ==
       ModelProfile::kGemma4Moe26BTrellis35VisionFp8;
   if (vision_profile) {
@@ -1954,7 +1961,7 @@ void StudioApp::DrawServer() {
   const int* mtp_values = moe_profile ? moe_mtp_values : generic_mtp_values;
   const char* const* mtp_labels =
       moe_profile ? moe_mtp_labels : generic_mtp_labels;
-  const int mtp_count = moe_profile ? 2 : 5;
+  const int mtp_count = settings_.server.profile == ModelProfile::kInkling2MiniK3 ? 1 : moe_profile ? 2 : 5;
   int mtp_index = settings_.server.mtp_draft_tokens == 0 ? 0
                                                         : (moe_profile ? 1 : 2);
   for (int index = 0; index < mtp_count; ++index) {
@@ -2348,6 +2355,7 @@ void StudioApp::RestoreChatModel() {
         if (ModelSelectionReady(config))
           ActivateModel(config, true);
         else {
+          if (config.profile == ModelProfile::kInkling2MiniK3) throw std::runtime_error("Local Inkling checkpoint is unavailable.");
           pending_chat_model_ = config;
           models_.DownloadProfile(config.profile);
           screen_ = Screen::kModels;
@@ -2408,7 +2416,7 @@ void StudioApp::StartSavedRequest() {
   generation_started_ = std::chrono::steady_clock::now();
   auto history = messages_; history.pop_back();
   auto generation = pending_request_settings_.generation;
-  const bool canvas = CanvasBrowserAvailable();
+  const bool canvas = pending_request_settings_.server.profile != ModelProfile::kInkling2MiniK3 && CanvasBrowserAvailable();
   const auto context = canvas ? CanvasInstructions(conversation_.canvases) +
                                     canvas_repair_instruction_
                               : std::string{};

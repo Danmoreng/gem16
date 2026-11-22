@@ -14,8 +14,9 @@ enum class ModelProfile {
   kGemma4Unified12B,
   kGemma4Moe26BA4B,
   kGemma4Moe26BTrellis35VisionFp8,
+  kInkling2MiniK3,
 };
-inline constexpr std::size_t kModelProfileCount = 3U;
+inline constexpr std::size_t kModelProfileCount = 4U;
 
 [[nodiscard]] constexpr std::size_t ModelProfileIndex(ModelProfile profile) {
   switch (profile) {
@@ -25,6 +26,8 @@ inline constexpr std::size_t kModelProfileCount = 3U;
       return 1U;
     case ModelProfile::kGemma4Moe26BTrellis35VisionFp8:
       return 2U;
+    case ModelProfile::kInkling2MiniK3:
+      return 3U;
   }
   return 0U;
 }
@@ -73,6 +76,7 @@ struct HealthSnapshot {
   std::string profile_id;
   std::string decode_mode;
   std::string qualification_state;
+  std::string kv_cache;
   bool text_only = false;
   bool supports_mtp = false;
   bool supports_vision = false;

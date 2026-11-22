@@ -156,12 +156,14 @@ std::string BuildChatPayload(const ServerConfig& server,
     first = false;
     std::string content = message.role == "user" ? UserTextWithDocuments(message)
                                                    : message.content;
-    if (message.role == "assistant") {
+    if (message.role == "assistant" && server.profile != ModelProfile::kInkling2MiniK3) {
       while (!content.empty() && (content.back() == ' ' || content.back() == '\n' || content.back() == '\r' || content.back() == '\t')) {
         content.pop_back();
       }
     }
     output << "{\"role\":" << json::Quote(message.role);
+    if (server.profile == ModelProfile::kInkling2MiniK3 && message.role == "assistant" && !message.reasoning.empty())
+      output << ",\"reasoning_content\":" << json::Quote(message.reasoning);
     if (!message.tool_calls.empty())
       output << ",\"tool_calls\":" << ToolCallsJson(message.tool_calls);
     if (message.role == "tool")

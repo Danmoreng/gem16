@@ -328,6 +328,7 @@ std::string AttachmentPolicyError(ModelProfile profile, MediaKind kind,
       profile == ModelProfile::kGemma4Unified12B) {
     return {};
   }
+  if (profile == ModelProfile::kInkling2MiniK3) return "Inkling K3 accepts text and text documents only.";
   if (profile == ModelProfile::kGemma4Moe26BA4B) {
     return "Gemma 4 26B A4B is text-only. Select a multimodal profile for media.";
   }

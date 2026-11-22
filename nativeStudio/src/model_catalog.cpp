@@ -44,6 +44,7 @@ constexpr std::array kProfiles{
         "Text (Trellis35 W4A8) · Vision (FP8 E4M3FN) · Fixed MTP D2 · "
         "229,120 tokens",
         kMoe26BVisionComponents},
+    ModelProfileCatalog{ModelProfile::kInkling2MiniK3, "Local experimental K3 checkpoint.", "Text · INT8 KV · one slot", {}},
 };
 
 // The qualified NVFP4 26B profile remains available to runtime, regression,

@@ -101,6 +101,7 @@ float ResolveUiScale(float configured_scale, float platform_scale,
 }
 
 std::filesystem::path ProfileTargetDirectory(ModelProfile profile) {
+  if (profile == ModelProfile::kInkling2MiniK3) return RepositoryRoot() / "models/checkpoints/inkling-2-mini-k3-fp8-v1";
   const auto* component = ComponentForProfile(
       CatalogForProfile(profile), ModelComponentKind::kTarget);
   return component ? ComponentDirectory(*component->catalog, ResolveHubRoot())
@@ -123,6 +124,7 @@ std::filesystem::path ProfileVisionDirectory(ModelProfile profile) {
 
 const char* ProfileLabel(ModelProfile profile) {
   switch (profile) {
+    case ModelProfile::kInkling2MiniK3: return "Inkling 2 Mini K3 (experimental)";
     case ModelProfile::kGemma4Unified12B:
       return "Gemma 4 12B Unified";
     case ModelProfile::kGemma4Moe26BA4B:
@@ -135,6 +137,7 @@ const char* ProfileLabel(ModelProfile profile) {
 
 const char* ProfileWireName(ModelProfile profile) {
   switch (profile) {
+    case ModelProfile::kInkling2MiniK3: return "inkling2-mini-k3";
     case ModelProfile::kGemma4Unified12B:
       return "gemma4_12b";
     case ModelProfile::kGemma4Moe26BA4B:
@@ -178,7 +181,13 @@ void ApplyProfileDefaults(ServerConfig& config, ModelProfile profile) {
   config.mtp_adaptive = false;
   config.vision_soft_token_budget = 280;
   config.vision_directory.clear();
-  if (profile == ModelProfile::kGemma4Moe26BA4B) {
+  if (profile == ModelProfile::kInkling2MiniK3) {
+    config.model_name = ProfileWireName(profile);
+    config.model_directory = ProfileTargetDirectory(profile).string();
+    config.assistant_directory.clear();
+    config.mtp_draft_tokens = 0;
+    config.max_context_tokens = 65536;
+  } else if (profile == ModelProfile::kGemma4Moe26BA4B) {
     config.model_name = "gemma4-26b-a4b";
     config.model_directory = ProfileTargetDirectory(profile).string();
     config.assistant_directory = ProfileAssistantDirectory(profile).string();
@@ -239,7 +248,9 @@ StudioSettings LoadSettings() {
     const std::string value = UnescapeLine(std::string_view(line).substr(delimiter + 1));
     try {
       if (key == "profile") {
-        if (value == "gemma4_26b_a4b")
+        if (value == "inkling2-mini-k3")
+          result.server.profile = ModelProfile::kInkling2MiniK3;
+        else if (value == "gemma4_26b_a4b")
           result.server.profile = ModelProfile::kGemma4Moe26BA4B;
         else if (value == "gemma4_26b_trellis35_vision_fp8")
           result.server.profile =

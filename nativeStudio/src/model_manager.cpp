@@ -170,6 +170,10 @@ std::optional<std::uint64_t> AvailableDiskBytes() {
 ProfileInstallState InspectProfile(const ModelProfileCatalog& profile,
                                    std::span<const ModelProfileCatalog> all) {
   ProfileInstallState state;
+  if (profile.profile == ModelProfile::kInkling2MiniK3) {
+    state.required_ready = std::filesystem::is_regular_file(ProfileTargetDirectory(profile.profile) / "checkpoint.json");
+    return state;
+  }
   state.required_ready = true;
   state.all_ready = true;
   std::set<std::filesystem::path> unique;
@@ -446,6 +450,11 @@ void ModelManager::VerifyInstalled() {
 }
 
 void ModelManager::DownloadProfile(ModelProfile profile) {
+  if (profile == ModelProfile::kInkling2MiniK3) {
+    std::scoped_lock lock(mutex_);
+    state_.error = "Inkling requires the locally compiled K3 checkpoint.";
+    return;
+  }
   {
     std::scoped_lock lock(mutex_);
     if (state_.Busy()) return;

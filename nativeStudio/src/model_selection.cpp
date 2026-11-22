@@ -43,7 +43,9 @@ ServerConfig SavedServerSelection(const std::string& record,
   if (!model.ok()) throw std::runtime_error("Invalid saved model identity.");
   const auto profile = Text(model.value(), "profile");
   ModelProfile selected;
-  if (profile == "gemma4_12b")
+  if (profile == "inkling2-mini-k3")
+    selected = ModelProfile::kInkling2MiniK3;
+  else if (profile == "gemma4_12b")
     selected = ModelProfile::kGemma4Unified12B;
   else if (profile == "gemma4_26b_trellis35_vision_fp8")
     selected = ModelProfile::kGemma4Moe26BTrellis35VisionFp8;
@@ -63,6 +65,8 @@ ServerConfig SavedServerSelection(const std::string& record,
   c.max_context_tokens = Number(data, "context");
   const auto draft = Number(data, "draft_tokens"),
              vision = Number(data, "vision_budget");
+  if (selected == ModelProfile::kInkling2MiniK3 && draft != 0)
+    throw std::runtime_error("Unsupported Inkling draft configuration.");
   if (c.max_context_tokens < 1 || c.max_context_tokens > 262144 ||
       (selected == ModelProfile::kGemma4Unified12B ? (draft < 0 || draft > 4)
                                                   : (draft != 0 && draft != 2)) ||

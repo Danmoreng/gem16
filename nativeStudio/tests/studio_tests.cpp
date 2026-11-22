@@ -225,6 +225,36 @@ bool TestLiveServerCompatibility() {
   return HealthCompatibilityError(config, health).empty();
 }
 
+bool TestInklingSelection() {
+  using namespace gem16::studio;
+  ServerConfig config;
+  ApplyProfileDefaults(config,ModelProfile::kInkling2MiniK3);
+  const auto command=BuildServerCommand(config);
+  const auto flag=std::ranges::find(command,"--profile");
+  if(flag==command.end() || std::next(flag)==command.end() || *std::next(flag)!="inkling2-mini-k3" ||
+      config.max_sessions!=1 || config.mtp_draft_tokens!=0 || !config.assistant_directory.empty() ||
+      !config.vision_directory.empty()) return false;
+  HealthSnapshot health;
+  health.available=true;
+  health.profile_id="inkling2-mini-k3";
+  health.decode_mode="ordinary";
+  health.text_only=true;
+  health.qualification_state="experimental";
+  health.session_limit=1;
+  health.kv_cache="int8";
+  health.max_context_tokens=config.max_context_tokens;
+  health.sampling_enabled=!config.greedy;
+  if(!HealthCompatibilityError(config,health).empty() ||
+      AttachmentPolicyError(config.profile,MediaKind::kImage,0).empty() ||
+      !AttachmentPolicyError(config.profile,MediaKind::kDocument,0).empty()) return false;
+  health.kv_cache="bf16";
+  if(HealthCompatibilityError(config,health).empty()) return false;
+  ChatMessage reply{"assistant","answer  ","thinking",false,false,{}};
+  auto payload=BuildChatPayload(config,{}, {reply},{});
+  return payload.find("\"reasoning_content\":\"thinking\"")!=payload.npos &&
+      payload.find("\"content\":\"answer  \"")!=payload.npos;
+}
+
 bool TestModelCatalog() {
   const auto catalog = gem16::studio::ModelCatalog();
   if (catalog.size() != gem16::studio::kModelProfileCount) return false;
@@ -1289,6 +1319,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "live server compatibility test failed\n");
     return 1;
   }
+  if (!TestInklingSelection()) { std::cerr << "Inkling profile integration failed\n"; return 1; }
   if (!TestModelCatalog()) {
     std::fprintf(stderr, "model catalog test failed\n");
     return 1;
